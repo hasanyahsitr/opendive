@@ -117,6 +117,7 @@ export function CommandBar() {
   const [replyText, setReplyText] = useState("");
   const [confirmation, setConfirmation] =
     useState<ConfirmationRequestEvent | null>(null);
+  const resolving = useRef<ConfirmationRequestEvent | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const settingsRef = useRef(settings);
@@ -308,21 +309,33 @@ export function CommandBar() {
 
   const handleConfirm = useCallback(async (approved: boolean) => {
     const req = confirmationRef.current;
-    if (!req) return;
-    setConfirmation(null);
-    if (!approved) {
-      setActive(false);
-      setStatus("idle");
-      setPhaseDetail("");
-    }
-    if (isTauriRuntime()) {
-      await invokeCmd(
+    if (!req || resolving.current === req) return;
+    resolving.current = req;
+    try {
+      const accepted = !isTauriRuntime() || await invokeCmd<boolean>(
         req.run_id === 0 ? "resolve_mcp" : "resolve_confirmation",
-        {
-          id: req.id,
-          approved,
-        },
-      ).catch(() => {});
+        { id: req.id, approved },
+      );
+      if (confirmationRef.current !== req) return;
+      setConfirmation(prev => prev === req ? null : prev);
+      if (!accepted) {
+        setErrorText(settingsRef.current.language === "tr"
+          ? "Bu onayın süresi doldu. İşlem yapılmadı."
+          : "This approval expired. No action was sent.");
+      } else if (!approved) {
+        setActive(false);
+        setStatus("idle");
+        setPhaseDetail("");
+      }
+    } catch {
+      // A failed IPC connection must not silently consume the decision.
+      const warning = settingsRef.current.language === "tr"
+        ? "Onay iletilemedi. Tekrar dene veya iptal et."
+        : "Could not send your choice. Retry or cancel.";
+      setConfirmation(prev => prev === req
+        ? { ...req, reasons: [...new Set([...req.reasons, warning])] } : prev);
+    } finally {
+      if (resolving.current === req) resolving.current = null;
     }
   }, []);
 
@@ -744,6 +757,7 @@ export function CommandBar() {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
+              onMouseDown={(event) => event.preventDefault()}
               onClick={() => void handleConfirm(false)}
               className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-[11px] text-white/85 transition"
             >
@@ -751,6 +765,7 @@ export function CommandBar() {
             </button>
             <button
               type="button"
+              onMouseDown={(event) => event.preventDefault()}
               onClick={() => void handleConfirm(true)}
               className="px-2.5 py-1 rounded-full bg-emerald-400 hover:bg-emerald-300 text-[#09120d] text-[11px] font-semibold transition"
             >

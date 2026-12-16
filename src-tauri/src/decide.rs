@@ -94,6 +94,68 @@ fn click(el: &UiElementSummary, mode: AgentMode, review: bool) -> String {
     }
     p.to_string()
 }
+// Use the OS accessibility tree for named browser controls without asking
+// users to expose their browsing session through a debugging port.
+fn named_control(goal: &str) -> Option<(&str, &str)> {
+    let (label, role) = if let Some(tab) = goal
+        .strip_suffix(" sekmesine geç")
+        .or_else(|| goal.strip_prefix("switch to tab "))
+    {
+        (tab, "Tab")
+    } else {
+        let raw = target(goal)?;
+        [
+            ("düğmesine", "Button"),
+            ("butonuna", "Button"),
+            ("bağlantısına", "Link"),
+            ("linkine", "Link"),
+            ("sekmesine", "Tab"),
+            ("button", "Button"),
+            ("link", "Link"),
+            ("tab", "Tab"),
+        ]
+        .iter()
+        .find_map(|(suffix, role)| Some((raw.strip_suffix(suffix)?.strip_suffix(' ')?, *role)))?
+    };
+    let label = label.trim().trim_matches(['“', '”', '"']);
+    let safe = format!("click {label}");
+    if target(&safe)? != label || label.contains(['<', '>']) || label.ends_with('…') {
+        return None;
+    }
+    Some((label, role))
+}
+
+fn control_plan(
+    goal: &str,
+    mode: AgentMode,
+    ui: &UiTreeSnapshot,
+) -> Option<(&'static str, String)> {
+    let (name, role) = named_control(goal)?;
+    if ui.permission_warning.is_some()
+        || ui.app_id.as_deref().is_none_or(str::is_empty)
+        || ui.window_title.trim().is_empty()
+    {
+        return None;
+    }
+    let mut options = ui
+        .elements
+        .iter()
+        .filter(|e| e.role == role && normalize(&e.name) == name);
+    let el = options.next()?;
+    if options.next().is_some() {
+        let text = if goal.ends_with("tıkla") || goal.ends_with("geç") {
+            "Aynı adlı birden fazla hedef var. Hangisini seçeyim?"
+        } else {
+            "Several controls match. Which one should I use?"
+        };
+        return Some((
+            "clarify",
+            json!({"done":true,"overlay_text":text}).to_string(),
+        ));
+    }
+    eligible(el).then(|| ("local", click(el, mode, false)))
+}
+
 fn local(goal: &str, mode: AgentMode, els: &[UiElementSummary]) -> Option<String> {
     if mode == AgentMode::Autonomous {
         let dy = match goal {
@@ -352,6 +414,9 @@ pub fn local_plan(
         };
     }
     let goal = normalize(goal.trim_end_matches(['.', '!']));
+    if let Some(plan) = control_plan(&goal, settings.mode, ui) {
+        return Some(plan);
+    }
     if let Some(plan) = local(&goal, settings.mode, &ui.elements) {
         return Some(("local", plan));
     }
@@ -469,6 +534,38 @@ mod tests {
         assert!(guide.actions.is_empty() && guide.annotations.len() == 1);
         assert!(local("click delete", AgentMode::Autonomous, &[e.clone(), e]).is_none());
     }
+    #[test]
+    fn browser_controls_require_an_exact_role_and_unique_live_label() {
+        let mut ui = UiTreeSnapshot {
+            app_id: Some("browser".into()),
+            window_title: "Page".into(),
+            platform: "test".into(),
+            elements: vec![element()],
+            capture_ms: 0,
+            permission_warning: None,
+        };
+        ui.elements[0].role = "Link".into();
+        ui.elements[0].name = "Projeler".into();
+        let mode = AgentMode::Autonomous;
+        for goal in ["projeler bağlantısına tıkla", "click projeler link"] {
+            let (route, plan) = control_plan(goal, mode, &ui).unwrap();
+            assert_eq!(route, "local");
+            assert!(matches!(
+                parse_agent_response(&plan).unwrap().actions.as_slice(),
+                [AgentAction::ClickElement { id: 7, .. }]
+            ));
+        }
+        assert!(control_plan("projeler düğmesine tıkla", mode, &ui).is_none());
+        assert!(control_plan("proje bağlantısına tıkla", mode, &ui).is_none());
+        ui.elements[0].role = "Tab".into();
+        assert!(control_plan("projeler sekmesine geç", mode, &ui).is_some());
+        ui.elements.push(ui.elements[0].clone());
+        let (route, plan) = control_plan("switch to tab projeler", mode, &ui).unwrap();
+        assert_eq!(route, "clarify");
+        assert!(parse_agent_response(&plan).unwrap().actions.is_empty());
+        assert!(control_plan("switch to tab x and delete", mode, &ui).is_none());
+    }
+
     #[test]
     fn recalled_control_is_unique_relocated_and_always_reviewed() {
         let mut ui = UiTreeSnapshot {

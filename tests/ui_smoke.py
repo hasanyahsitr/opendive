@@ -46,6 +46,12 @@ with sync_playwright() as p:
  if(cmd==='diagnostics'||cmd==='learning_summary')return [];
  if(cmd==='mcp_session')return a.enabled?{url:"http://127.0.0.1:12121/mcp",token:"private-secret"}:null;
  if(cmd==='save_settings_cmd'){window.saved=a.settings;throw Error("stubbed save")}
+ if(cmd==='resolve_confirmation'){
+    window.sent=(window.sent||0)+1;
+    if(sent===1)throw Error('temporary transport failure');
+    window.confirmed=a;
+    return new Promise(resolve=>window.accept=resolve);
+ }
  if(cmd==='resolve_mcp'){window.resolved=a;return true}
  if(cmd==='get_agent_snapshot')return {active:true,status:'thinking',detail:'Test'};
  if(cmd==='transcribe_audio')return new Promise(r=>window.finishSTT=r);
@@ -103,6 +109,15 @@ with sync_playwright() as p:
     page.get_by_text("A system command could change files or settings.",exact=True).wait_for()
     body=page.locator("body").inner_text()
     assert all(s not in body for s in ["powershell", "run_shell", "raw model output", "{"])
+    page.get_by_text("Onayla",exact=True).click()
+    page.get_by_text("Onay iletilemedi.",exact=False).wait_for()
+    button=page.get_by_text("Onayla",exact=True)
+    button.click()
+    button.click()
+    assert page.evaluate("sent===2 && confirmed.id===5 && confirmed.approved")
+    page.evaluate('accept(true)')
+    button.wait_for(state="hidden")
+    print("Failed approval can be retried and double click sends once")
     page.evaluate('fire("agent:confirmation-cleared",{})')
     page.evaluate("""fire("agent:reply",{text:JSON.stringify({type:"click",x:385,y:985}),speak:true});
         fire("agent:error",{message:"powershell -Command sensitive"})""")

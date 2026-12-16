@@ -156,6 +156,105 @@ fn tokenize_words(normalized: &str) -> Vec<String> {
     tokens
 }
 
+pub(crate) fn empty_approval(turn: &AgentTurnResponse) -> bool {
+    (turn.requires_confirmation
+        || turn
+            .actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::AskConfirm { .. })))
+        && !turn.actions.iter().any(AgentAction::is_os_input)
+}
+
+#[test]
+fn approval_without_a_bound_action_gets_no_permission() {
+    let parse = crate::schema::parse_agent_response;
+    let mut turn = parse(r#"{"actions":[{"type":"ask_confirm","message":"OK?"}]}"#).unwrap();
+    assert!(empty_approval(&turn));
+    turn.actions.push(AgentAction::ClipboardRead);
+    assert!(!empty_approval(&turn));
+    assert!(evaluate_turn(&turn, &[], "Window", false, false).blocked);
+}
+
+/// The user's goal (never screen contents or a model's rationale) determines
+/// whether proposing a shell command makes sense. Explicit commands still
+/// require the ordinary safety evaluation and individual approval.
+pub(crate) fn unsolicited_shell(goal: &str, actions: &[AgentAction]) -> bool {
+    if !actions
+        .iter()
+        .any(|a| matches!(a, AgentAction::RunShell { .. }))
+    {
+        return false;
+    }
+    let tokens = tokenize_words(&normalize_text(goal));
+    let has = |words: &[&str]| tokens.iter().any(|word| words.contains(&word.as_str()));
+    if has(&[
+        "never",
+        "not",
+        "without",
+        "çalıştırma",
+        "kullanma",
+        "kullanmadan",
+        "istemiyorum",
+        "yürütme",
+    ]) {
+        return true;
+    }
+    let command = has(&[
+        "powershell",
+        "terminal",
+        "terminalde",
+        "komut",
+        "komutu",
+        "komutunu",
+        "komutları",
+        "cmd",
+        "shell",
+        "bash",
+        "command",
+        "commands",
+        "script",
+        "betiği",
+    ]);
+    let run = has(&[
+        "run",
+        "execute",
+        "çalıştır",
+        "calistir",
+        "yürüt",
+        "işlet",
+        "kullan",
+        "use",
+    ]);
+    !(command && run)
+}
+
+#[test]
+fn normal_goals_do_not_offer_shell_even_if_the_planner_suggests_it() {
+    let plan = crate::schema::parse_agent_response(
+        r#"{"actions":[{"type":"run_shell","command":"echo test"}]}"#,
+    )
+    .unwrap();
+    for goal in [
+        "CapCut aç",
+        "Proje oluştur",
+        "ChatGPT ekranını oku",
+        "PowerShell kullanmadan Canva aç",
+        "do not run a command",
+    ] {
+        assert!(unsolicited_shell(goal, &plan.actions));
+    }
+    for goal in ["PowerShell komutunu çalıştır", "Run a shell command"] {
+        assert!(!unsolicited_shell(goal, &plan.actions));
+        assert!(evaluate_turn(&plan, &[], "ChatGPT", false, false).blocked);
+    }
+    assert!(!unsolicited_shell(
+        "CapCut aç",
+        &[AgentAction::LaunchApp {
+            app: "capcut".into()
+        }]
+    ));
+}
+
 fn scan_text_for_risks(text: &str, matches: &mut BTreeSet<String>) {
     if text.trim().is_empty() {
         return;

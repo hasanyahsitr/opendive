@@ -171,6 +171,8 @@ struct Sample {
     successes: u32,
     latency_ms: u64,
     misses: u8,
+    #[serde(default)]
+    slow_responses: u8,
 }
 impl Sample {
     fn observe(&mut self, ms: Option<u64>) {
@@ -191,7 +193,11 @@ impl Sample {
         }
     }
     fn response_budget(&self) -> u64 {
-        if self.successes >= 3 && self.misses == 0 {
+        if self.slow_responses > 0 {
+            // Retain a little more observation time for an unresponsive app.
+            // The initial probe still runs at 30 ms and returns immediately on change.
+            240 + u64::from(self.slow_responses.min(3)) * 180
+        } else if self.successes >= 3 && self.misses == 0 {
             self.latency_ms.saturating_mul(3).clamp(105, 420)
         } else {
             240
@@ -308,31 +314,48 @@ impl Launches {
     ) {
         use crate::feedback::Effect;
         let key = Self::response_key(action, scope);
+        if effect == Effect::Unknown && !self.samples.contains_key(&key) {
+            return;
+        }
+        if !self.samples.contains_key(&key)
+            && self.samples.keys().filter(|k| k.starts_with("ui:")).count() >= 256
+        {
+            if let Some(least) = self
+                .samples
+                .iter()
+                .filter(|(k, _)| k.starts_with("ui:"))
+                .min_by_key(|(_, v)| v.successes)
+                .map(|(k, _)| k.clone())
+            {
+                self.samples.remove(&least);
+            }
+        }
+        let sample = self.samples.entry(key).or_default();
+        let previous = sample.slow_responses;
         match effect {
             Effect::Changed(ms) => {
-                if !self.samples.contains_key(&key)
-                    && self.samples.keys().filter(|k| k.starts_with("ui:")).count() >= 256
-                {
-                    if let Some(least) = self
-                        .samples
-                        .iter()
-                        .filter(|(k, _)| k.starts_with("ui:"))
-                        .min_by_key(|(_, v)| v.successes)
-                        .map(|(k, _)| k.clone())
-                    {
-                        self.samples.remove(&least);
-                    }
+                sample.observe(Some(ms));
+                if ms <= 240 {
+                    sample.slow_responses = previous.saturating_sub(1)
                 }
-                self.save_sample(key, Some(ms))
             }
-            Effect::Quiet | Effect::Unknown if self.samples.contains_key(&key) => {
-                self.save_sample(key, None)
+            Effect::Quiet | Effect::Unknown => {
+                sample.observe(None);
+                // Screen capture failures are not evidence of a slow app.
+                sample.slow_responses = if effect == Effect::Quiet && scope.is_some() {
+                    previous.saturating_add(1).min(3)
+                } else {
+                    previous
+                };
             }
-            _ => {}
         }
+        self.persist_samples();
     }
     fn save_sample(&mut self, key: String, ms: Option<u64>) {
         self.samples.entry(key).or_default().observe(ms);
+        self.persist_samples();
+    }
+    fn persist_samples(&self) {
         if let Ok(bytes) = serde_json::to_vec(&self.samples) {
             if let Err(err) = crate::settings::write_private(&self.path, &bytes) {
                 tracing::warn!("Learning save failed: {err}");
@@ -575,7 +598,20 @@ mod tests {
         assert_eq!(l.response_budget(Type, None), 240);
         assert_eq!(l.response_budget(Click, Some("b")), 240);
         l.observe_response(Click, Effect::Quiet, Some("a"));
-        assert_eq!(l.response_budget(Click, Some("a")), 240);
+        assert_eq!(l.response_budget(Click, Some("a")), 420);
+        for _ in 0..5 {
+            l.observe_response(Click, Effect::Quiet, Some("a"));
+        }
+        let mut l = Launches::new(file.clone());
+        assert_eq!(l.response_budget(Click, Some("a")), 780);
+        assert_eq!(l.response_budget(Click, Some("b")), 240);
+        assert_eq!(l.response_budget(Type, Some("a")), 240);
+        l.observe_response(Click, Effect::Unknown, Some("a"));
+        assert_eq!(l.response_budget(Click, Some("a")), 780);
+        for _ in 0..3 {
+            l.observe_response(Click, Effect::Changed(50), Some("a"));
+        }
+        assert_eq!(l.response_budget(Click, Some("a")), 150);
         l.reset().unwrap();
         assert!(!file.exists());
         assert!(l.summary().is_empty());

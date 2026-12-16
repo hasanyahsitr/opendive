@@ -175,6 +175,17 @@ jobs:
           }
           grep -Fq "test result: ok. 1 passed" cli.log
 
+      - name: Verify Windows approval, focus and background layout
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib windows_approval_resume -- --ignored --nocapture 2>&1 | tee focus.log || {
+            echo "::error::$(tail -n 20 focus.log | head -c 1400 | tr '\n' ' ')"
+            exit 1
+          }
+          grep -Fq "test result: ok. 1 passed" focus.log
+
       - name: Exercise thin strokes on a disposable Windows desktop
         if: runner.os == 'Windows'
         shell: bash
@@ -212,6 +223,6 @@ jobs:
           sha256sum *.exe > SHA256SUMS.txt
           echo "::notice::$(cat SHA256SUMS.txt)"
           gh release create "internal-windows-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --draft --target "$GITHUB_SHA" \
-            --repo "$GITHUB_REPOSITORY" --title "OpenDive Test 0.6.4-1 · Windows only · Do not publish" \
-            --notes "Unpublished Windows app discovery and Paint validation build. Unsigned. Do not publish this draft." \
+            --repo "$GITHUB_REPOSITORY" --title "OpenDive Test 0.6.4-2 · Windows only · Do not publish" \
+            --notes "Windows approval resume, target validation, background layout and local learning tests. Unsigned. Do not publish this draft." \
             *.exe SHA256SUMS.txt

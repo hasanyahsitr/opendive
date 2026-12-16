@@ -701,8 +701,7 @@ impl SteeringCoordinator {
                         "Confirmation #{id} ({approved}) resolved for window \"{}\"",
                         taken.window_title
                     );
-                    let _ = taken.tx.send(approved);
-                    return true;
+                    return taken.tx.send(approved).is_ok();
                 }
             }
         }
@@ -1057,6 +1056,9 @@ impl AgentRuntime {
         let mut repeated_sig_count: usize = 0;
         let mut progress = crate::feedback::Progress::default();
         let mut refreshed_target = false;
+        let mut refused_shell = false;
+        let mut empty_approval_seen = false;
+        let mut refreshed_window = false;
 
         'steps: for step in 1..=max_steps {
             if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
@@ -1070,6 +1072,9 @@ impl AgentRuntime {
                 last_action_sig.clear();
                 progress = crate::feedback::Progress::default();
                 refreshed_target = false;
+                refused_shell = false;
+                empty_approval_seen = false;
+                refreshed_window = false;
                 pending_tool_outputs.clear();
                 clock_drawn = false;
                 last_step_had_gui = false;
@@ -1410,11 +1415,15 @@ impl AgentRuntime {
                 continue;
             }
 
+            platform_win::capture_external_foreground();
             let original_hwnd = visible_windows
                 .iter()
                 .find(|w| w.is_foreground && w.process_id != 0)
                 .map(|w| w.hwnd)
                 .or_else(platform_win::last_external_hwnd);
+            let original_window = visible_windows
+                .iter()
+                .find(|w| Some(w.hwnd) == original_hwnd);
             let bridge_dom = self
                 .ws_bridge
                 .format_dom_for_llm(&ui_tree.window_title)
@@ -1455,6 +1464,9 @@ impl AgentRuntime {
             if designing {
                 observation.push('\n');
                 observation.push_str(crate::design::INSTRUCTIONS);
+            }
+            if refused_shell {
+                observation.push_str("\n<agent_feedback>Use only visible desktop controls or native app tools. No shell, scripts, command launchers or clipboard workarounds. If blocked explain the missing control without claiming completion.</agent_feedback>");
             }
             if let Some(hint) = recovery.prompt() {
                 observation.push_str(&format!("\n<agent_feedback>{hint}</agent_feedback>"));
@@ -1725,6 +1737,26 @@ impl AgentRuntime {
                 }
             }
             prepare_turn(&mut parsed, &active_goal, paint.is_some());
+            if current_settings.mode == AgentMode::Autonomous
+                && crate::safety::unsolicited_shell(&active_goal, &parsed.actions)
+            {
+                if !refused_shell && step < max_steps {
+                    refused_shell = true;
+                    self.record(format!("#{run_id}.{step} · replan without shell"));
+                    pending_tool_outputs.push("Command not requested. Nothing executed. Use the ordinary GUI for this task.".into());
+                    continue;
+                }
+                self.emit_error(
+                    &app,
+                    step,
+                    if is_tr {
+                        "Uygulama içinde uygun yolu bulamadım. Sistem komutu çalıştırmadım."
+                    } else {
+                        "I could not find a route in the app. No system command ran."
+                    },
+                );
+                break;
+            }
             if route == "planner" {
                 let is_click = |a: &AgentAction| {
                     matches!(
@@ -1744,6 +1776,20 @@ impl AgentRuntime {
                     parsed.done = false;
                     parsed.overlay_text.clear();
                 }
+            }
+            // A bare confirmation contains no operation to authorize. Replan
+            // once without granting permission for any future proposal.
+            if current_settings.mode == AgentMode::Autonomous
+                && route == "planner"
+                && crate::safety::empty_approval(&parsed)
+            {
+                if !empty_approval_seen && step < max_steps {
+                    empty_approval_seen = true;
+                    pending_tool_outputs.push("No actionable proposal. No approval granted. Propose the actual next action for local safety review or ask a clarifying question in overlay_text without requesting approval.".into());
+                    continue;
+                }
+                self.emit_error(&app,step,if is_tr{"Sonraki adımı belirleyemedim. Ne yapmak istediğini biraz daha açık tarif et."}else{"Could not determine the next step. Please clarify your goal."});
+                break;
             }
             if designing && route == "planner" && recovery.prompt().is_none() {
                 use crate::design::Check;
@@ -1994,11 +2040,12 @@ impl AgentRuntime {
                     .register_confirmation(run_id, ui_tree.window_title.clone())
                     .await;
 
+                // A pointer click on Approve must not activate the command bar.
                 if let Some(pill) = app.get_webview_window("command-bar") {
-                    platform_win::set_window_no_activate(&pill, false);
+                    platform_win::set_window_no_activate(&pill, true);
                 }
 
-                let _ = app.emit_to(
+                let delivered = app.emit_to(
                     "command-bar",
                     "agent:confirmation-required",
                     ConfirmationRequestEvent {
@@ -2020,17 +2067,20 @@ impl AgentRuntime {
                     },
                 );
 
-                let approved = tokio::select! {
-                    _ = step_token.cancelled() => false,
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => false,
-                    res = rx => res.unwrap_or(false),
+                let approved = if delivered.is_err() {
+                    None
+                } else {
+                    tokio::select! {
+                        _ = step_token.cancelled() => None,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => None,
+                        res = rx => res.ok(),
+                    }
                 };
-
-                let _ = app.emit_to("command-bar", "agent:confirmation-cleared", ());
-
-                if let Some(pill) = app.get_webview_window("command-bar") {
-                    platform_win::set_window_no_activate(&pill, true);
+                // Remove only the outstanding request, never a newer prompt.
+                if approved.is_none() {
+                    self.coordinator.resolve_confirmation(conf_id, false).await;
                 }
+                let _ = app.emit_to("command-bar", "agent:confirmation-cleared", ());
 
                 if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
                     break;
@@ -2038,6 +2088,21 @@ impl AgentRuntime {
                 if self.coordinator.has_pending_steering() {
                     continue;
                 }
+                let Some(approved) = approved else {
+                    if step_token.is_cancelled() {
+                        continue;
+                    }
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Onay alınamadı veya süresi doldu. İşlem yapılmadı."
+                        } else {
+                            "Approval expired or was unavailable. No action was sent."
+                        },
+                    );
+                    break;
+                };
                 if !approved {
                     if route == "learned" {
                         self.choices.lock().unwrap().forget(&active_goal, &ui_tree);
@@ -2045,26 +2110,74 @@ impl AgentRuntime {
                     complete = true;
                     break;
                 }
+                self.set_status(
+                    &app,
+                    AgentStatus::Executing,
+                    step,
+                    if is_tr {
+                        "Devam ediyorum…"
+                    } else {
+                        "Resuming…"
+                    },
+                );
+            }
 
-                if original_hwnd.is_some() && platform_win::last_external_hwnd() != original_hwnd {
-                    self.emit_error(&app, step, "Target window changed. Approval expired.");
-                    break;
+            // Bind approvals and desktop input to the original external window.
+            // Compare native titles on Windows, not two potentially incomplete
+            // UIA tree reads. A changed title requires a completely new plan.
+            if mode_now == AgentMode::Autonomous
+                && (safety.blocked || Interaction::from_batch(&parsed.actions).is_some())
+            {
+                let mut state = platform_win::input_target(
+                    original_window,
+                    app.get_webview_window("command-bar").as_ref(),
+                    &step_token,
+                )
+                .await;
+                if !cfg!(target_os = "windows") && safety.blocked {
+                    if original_hwnd.is_some()
+                        && platform_win::last_external_hwnd() != original_hwnd
+                    {
+                        state = platform_win::Focus::Changed;
+                    } else if !ui_tree.window_title.is_empty() {
+                        let b = frame.monitor;
+                        let live =
+                            tokio::task::spawn_blocking(move || read_active_ui_tree(&b)).await;
+                        if !live.is_ok_and(|t| {
+                            t.window_title == ui_tree.window_title && t.app_id == ui_tree.app_id
+                        }) {
+                            state = platform_win::Focus::Retitled;
+                        }
+                    }
                 }
-                platform_win::restore_external_foreground();
-                tokio::time::sleep(Duration::from_millis(50)).await;
                 if step_token.is_cancelled() {
                     continue;
                 }
-                if !ui_tree.window_title.is_empty() {
-                    let b = frame.monitor;
-                    let title =
-                        tokio::task::spawn_blocking(move || read_active_ui_tree(&b).window_title)
-                            .await
-                            .unwrap_or_default();
-                    if title != ui_tree.window_title {
-                        self.emit_error(&app, step, "Window changed. Approval expired.");
-                        break;
-                    }
+                if state == platform_win::Focus::Retitled
+                    && !refreshed_window
+                    && route == "planner"
+                    && step < max_steps
+                    && !reviewing_alternative
+                    && photo_request.is_none()
+                {
+                    refreshed_window = true;
+                    last_action_sig.clear();
+                    self.dedup.lock().unwrap().invalidate();
+                    pending_tool_outputs.push("Window title changed before dispatch. No input was sent. Approval no longer applies. Inspect the current page and verify the goal before proposing a fresh plan.".into());
+                    self.record(format!("#{run_id}.{step} · refreshed window"));
+                    continue;
+                }
+                if state != platform_win::Focus::Ready {
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Hedef pencere değişti. Yanlış yere işlem yapmamak için durdum."
+                        } else {
+                            "The target changed. I stopped before sending input to another window."
+                        },
+                    );
+                    break;
                 }
             }
 
@@ -2081,7 +2194,10 @@ impl AgentRuntime {
                 | AgentAction::RightClick { x, y, .. },
             ) = parsed.actions.first()
             {
-                if photo_request.is_some() || llm_start.elapsed() >= Duration::from_secs(2) {
+                if safety.blocked
+                    || photo_request.is_some()
+                    || llm_start.elapsed() >= Duration::from_secs(2)
+                {
                     let (x, y, reference) = (*x, *y, probe.clone());
                     let stable = tokio::task::spawn_blocking(move || {
                         reference.still_matches(chosen_idx, x, y)
@@ -2269,9 +2385,13 @@ impl AgentRuntime {
                                 break 'steps;
                             };
                             let (hwnd, pid, bounds) = (win.hwnd, win.process_id, frame.monitor);
-                            platform_win::capture_external_foreground();
-                            if platform_win::last_external_hwnd() != Some(hwnd)
-                                || !platform_win::restore_external_foreground()
+                            if platform_win::input_target(
+                                Some(win),
+                                app.get_webview_window("command-bar").as_ref(),
+                                &step_token,
+                            )
+                            .await
+                                != platform_win::Focus::Ready
                             {
                                 self.emit_error(
                                     &app,
@@ -2377,15 +2497,26 @@ impl AgentRuntime {
                             });
                             if seg_has_gui {
                                 step_had_gui = true;
-                                if cfg!(target_os = "windows")
-                                    && (original_hwnd.is_none()
-                                        || original_hwnd != platform_win::last_external_hwnd()
-                                        || !platform_win::restore_external_foreground())
-                                {
+                                // Check again after slow target lookup. Never send a
+                                // partial batch twice, or steal focus after a switch.
+                                let state = platform_win::input_target(
+                                    original_window,
+                                    app.get_webview_window("command-bar").as_ref(),
+                                    &step_token,
+                                )
+                                .await;
+                                if step_token.is_cancelled() {
+                                    continue 'steps;
+                                }
+                                if state != platform_win::Focus::Ready {
                                     self.emit_error(
                                         &app,
                                         step,
-                                        "Target window changed. Input cancelled.",
+                                        if is_tr {
+                                            "Etkin pencere değişti. Girdi göndermedim."
+                                        } else {
+                                            "The active window changed. Input was not sent."
+                                        },
                                     );
                                     break 'steps;
                                 }
@@ -3179,6 +3310,23 @@ mod tests {
         assert!(run.batch_cancel.load(Ordering::SeqCst));
         assert!(run.step_cancel.is_cancelled());
         assert_eq!(rx.await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn expired_confirmation_is_never_acknowledged() {
+        let coord = SteeringCoordinator::new(true);
+        let run = coord.start_run();
+        let (id, rx) = coord
+            .register_confirmation(run.run_id, "Editor".into())
+            .await;
+        drop(rx);
+        assert!(!coord.resolve_confirmation(id, true).await);
+        let (next, live) = coord
+            .register_confirmation(run.run_id, "Editor".into())
+            .await;
+        assert!(!coord.resolve_confirmation(id, false).await);
+        assert!(coord.resolve_confirmation(next, true).await);
+        assert!(live.await.unwrap());
     }
 
     #[tokio::test]

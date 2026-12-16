@@ -21,6 +21,77 @@ pub struct WindowInfo {
     pub is_foreground: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Ready,
+    Changed,
+    Retitled,
+    #[cfg(any(target_os = "windows", test))]
+    Restore,
+    #[cfg(any(target_os = "windows", test))]
+    Wait,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn focus_decision(target: isize, active: isize, pill: Option<isize>, last: Option<isize>) -> Focus {
+    if active == 0 {
+        Focus::Wait
+    } else if active == target {
+        Focus::Ready
+    } else if Some(active) == pill && last == Some(target) {
+        Focus::Restore
+    } else {
+        Focus::Changed
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) async fn input_target(
+    target: Option<&WindowInfo>,
+    pill: Option<&tauri::WebviewWindow>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Focus {
+    let Some(target) = target else {
+        return Focus::Changed;
+    };
+    let pill = pill.and_then(|p| p.hwnd().ok()).map(|h| h.0 as isize);
+    for _ in 0..12 {
+        if cancel.is_cancelled() {
+            return Focus::Changed;
+        }
+        match imp::check_input_target(target, pill) {
+            Focus::Restore | Focus::Wait | Focus::Retitled => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await
+            }
+            state => return state,
+        }
+    }
+    match imp::check_input_target(target, pill) {
+        Focus::Restore | Focus::Wait => Focus::Changed,
+        state => state,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) async fn input_target(
+    _target: Option<&WindowInfo>,
+    _pill: Option<&tauri::WebviewWindow>,
+    _cancel: &tokio_util::sync::CancellationToken,
+) -> Focus {
+    Focus::Ready
+}
+
+#[test]
+fn only_the_pill_can_restore_the_bound_window() {
+    use Focus::*;
+    assert_eq!(focus_decision(10, 10, Some(5), Some(3)), Ready);
+    assert_eq!(focus_decision(10, 5, Some(5), Some(10)), Restore);
+    assert_eq!(focus_decision(10, 0, Some(5), Some(10)), Wait);
+    assert_eq!(focus_decision(10, 5, Some(5), Some(3)), Changed);
+    assert_eq!(focus_decision(10, 7, Some(5), Some(10)), Changed);
+    assert_eq!(focus_decision(10, 7, None, Some(10)), Changed);
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn process_image(pid: u32) -> Option<String> {
     use windows_sys::Win32::{
@@ -156,28 +227,18 @@ fn find_matching_window_index(windows: &[WindowInfo], query: &str) -> Option<usi
         }
     }
 
-    for cand in &candidates {
-        if let Some(pos) = windows
-            .iter()
-            .position(|w| normalize_match_text(&w.title).trim() == cand)
-        {
-            return Some(pos);
-        }
-    }
-    for cand in &candidates {
-        if let Some(pos) = windows
-            .iter()
-            .position(|w| normalize_match_text(&w.title).trim().starts_with(cand))
-        {
-            return Some(pos);
-        }
-    }
-    for cand in &candidates {
-        if let Some(pos) = windows
-            .iter()
-            .position(|w| normalize_match_text(&w.title).contains(cand))
-        {
-            return Some(pos);
+    // Do not pick the first window when two tabs or documents share a title.
+    for rank in 0..3 {
+        let mut matches = windows.iter().enumerate().filter(|(_, w)| {
+            let title = normalize_match_text(&w.title);
+            candidates.iter().any(|cand| match rank {
+                0 => title.trim() == cand,
+                1 => title.trim().starts_with(cand),
+                _ => title.contains(cand),
+            })
+        });
+        if let Some((idx, _)) = matches.next() {
+            return matches.next().is_none().then_some(idx);
         }
     }
     None
@@ -249,10 +310,11 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MoveWindow, PostMessageW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
         SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE,
-        SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
+        SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+        WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
     };
 
     use super::{find_matching_window_index, point_in_bounds, MonitorInfo, WindowInfo};
@@ -563,6 +625,19 @@ mod imp {
         let hwnd = matched.hwnd as HWND;
         let op_norm = op.trim().to_ascii_lowercase();
         let mut resulting_mon = matched.monitor_index;
+        let mut live_pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut live_pid);
+        }
+        if live_pid != matched.process_id || live_pid == 0 {
+            return Err("Pencere değişti.".into());
+        }
+        let background = title_query.is_some_and(|s| !s.trim().is_empty())
+            && !matched.is_foreground
+            && matches!(
+                op_norm.as_str(),
+                "minimize" | "restore" | "snap_left" | "snap_right" | "move_to_monitor"
+            );
 
         match op_norm.as_str() {
             "maximize" => unsafe {
@@ -572,7 +647,23 @@ mod imp {
                 LAST_EXTERNAL_HWND.store(matched.hwnd, Ordering::SeqCst);
             },
             "minimize" => unsafe {
-                ShowWindow(hwnd, SW_MINIMIZE);
+                ShowWindow(
+                    hwnd,
+                    if background {
+                        SW_SHOWMINNOACTIVE
+                    } else {
+                        SW_MINIMIZE
+                    },
+                );
+                if IsIconic(hwnd) == 0 {
+                    return Err("Pencere küçültülemedi.".into());
+                }
+            },
+            "restore" if background => unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                    return Err("Pencere geri yüklenemedi.".into());
+                }
             },
             "restore" => unsafe {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -621,12 +712,40 @@ mod imp {
                     }
                 };
                 unsafe {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    MoveWindow(hwnd, nx, ny, nw, nh, 1);
-                    AllowSetForegroundWindow(matched.process_id);
-                    BringWindowToTop(hwnd);
-                    SetForegroundWindow(hwnd);
-                    LAST_EXTERNAL_HWND.store(matched.hwnd, Ordering::SeqCst);
+                    if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                        ShowWindow(
+                            hwnd,
+                            if background {
+                                SW_SHOWNOACTIVATE
+                            } else {
+                                SW_RESTORE
+                            },
+                        );
+                    }
+                    if SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    ) == 0
+                    {
+                        return Err("Pencere taşınamadı.".into());
+                    }
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetWindowRect(hwnd, &mut rect) == 0
+                        || rect.left.abs_diff(nx) > 8
+                        || rect.top.abs_diff(ny) > 8
+                    {
+                        return Err("Yeni pencere konumu doğrulanamadı.".into());
+                    }
                 }
                 resulting_mon = Some(mon_idx);
             }
@@ -637,7 +756,7 @@ mod imp {
 
         Ok((
             format!("Window `{}` -> {op_norm}", matched.title),
-            resulting_mon,
+            if background { None } else { resulting_mon },
         ))
     }
 
@@ -702,6 +821,50 @@ mod imp {
 
     pub fn has_foreground(hwnd: isize) -> bool {
         unsafe { GetForegroundWindow() as isize == hwnd }
+    }
+
+    // Only return focus from our own command bar, never from a different
+    // application. The 200 ms background tracker is not a dispatch lock.
+    pub(super) fn check_input_target(target: &WindowInfo, pill: Option<isize>) -> super::Focus {
+        use super::Focus;
+        unsafe {
+            let hwnd = target.hwnd as HWND;
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0
+                || pid != target.process_id
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+            {
+                return Focus::Changed;
+            }
+            let active = GetForegroundWindow() as isize;
+            let decision = super::focus_decision(target.hwnd, active, pill, last_external_hwnd());
+            if decision == Focus::Restore {
+                // SetForegroundWindow may complete asynchronously.
+                if GetForegroundWindow() as isize == active {
+                    SetForegroundWindow(hwnd);
+                }
+                return Focus::Wait;
+            }
+            if decision != Focus::Ready {
+                return decision;
+            }
+            LAST_EXTERNAL_HWND.store(target.hwnd, Ordering::SeqCst);
+            let n = GetWindowTextLengthW(hwnd);
+            if n <= 0 {
+                return Focus::Wait;
+            }
+            let mut buf = vec![0u16; n as usize + 1];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), n + 1);
+            if len <= 0 || len != n || GetForegroundWindow() != hwnd {
+                return Focus::Wait;
+            }
+            if String::from_utf16_lossy(&buf[..len as usize]).trim() != target.title {
+                return Focus::Retitled;
+            }
+            Focus::Ready
+        }
     }
 
     pub fn restore_external_foreground() -> bool {
@@ -1270,6 +1433,10 @@ mod tests {
 
         assert_eq!(find_matching_window_index(&windows, "paint"), Some(0));
         assert_eq!(
+            find_matching_window_index(&[windows[0].clone(), windows[0].clone()], "paint"),
+            None
+        );
+        assert_eq!(
             find_matching_window_index(&windows, "Denetim Masası"),
             Some(1)
         );
@@ -1279,4 +1446,72 @@ mod tests {
         assert!(text.contains("[M0][ACTIVE] \"Adsız - Paint\""));
         assert!(text.contains("[M2] \"Control Panel"));
     }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[tokio::test]
+#[ignore = "Run only on a disposable GitHub-hosted Windows desktop"]
+async fn windows_approval_resume() {
+    use crate::input::{EnigoInputDriver, InputDriver};
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    let mut child = Command::new("python")
+        .arg("../tests/focus_fixture.py")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let displays = [MonitorInfo {
+        index: 0,
+        id: 1,
+        name: "Test".into(),
+        is_primary: true,
+        bounds: crate::coords::MonitorBounds {
+            width: 1024,
+            height: 740,
+            ..Default::default()
+        },
+    }];
+    let windows = list_visible_windows(&displays);
+    let editor = windows
+        .iter()
+        .find(|w| w.process_id == child.id() && w.title == "OpenDive fixture editor")
+        .unwrap();
+    let other = windows
+        .iter()
+        .find(|w| w.process_id == child.id() && w.title == "OpenDive fixture background")
+        .unwrap();
+    let coordinator = crate::agent::SteeringCoordinator::new(true);
+    let run = coordinator.start_run();
+    let (id, rx) = coordinator
+        .register_confirmation(run.run_id, editor.title.clone())
+        .await;
+    let (_, monitor) = manage_window(Some(&other.title), "snap_right", None, &displays).unwrap();
+    assert!(monitor.is_none());
+    assert!(has_foreground(editor.hwnd));
+    assert!(coordinator.resolve_confirmation(id, true).await && rx.await.unwrap());
+    assert!(!coordinator.resolve_confirmation(id, true).await);
+    // A delayed tracker must not veto the actual foreground window.
+    set_last_external_hwnd(other.hwnd);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(
+        input_target(Some(editor), None, &cancel).await,
+        Focus::Ready
+    );
+    assert_eq!(
+        input_target(Some(other), None, &cancel).await,
+        Focus::Changed
+    );
+    let mut driver = EnigoInputDriver::new(Some(editor.hwnd)).unwrap();
+    driver.type_text("x").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "x");
+    let _ = child.kill();
+    let _ = child.wait();
 }

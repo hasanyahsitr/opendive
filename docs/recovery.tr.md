@@ -1,6 +1,15 @@
-# OpenDive Test 0.6.4-1
+# OpenDive Test 0.6.4-2
 
-Bu sürüm Windows x64 için yayımlanmamış bir denemedir. Eski OpenDive'ı sistem tepsisinden tamamen kapatın. OpenDive Test'i başlatın ve balonun altında **TEST 0.6.4-1** yazdığını doğrulayın. Test ve ana sürümün ayarları ayrıdır.
+Bu sürüm Windows x64 için yayımlanmamış bir denemedir. Eski OpenDive'ı sistem tepsisinden tamamen kapatın. OpenDive Test'i başlatın ve balonun altında **TEST 0.6.4-2** yazdığını doğrulayın. Test ve ana sürümün ayarları ayrıdır.
+
+## Onay ve odak kontrolü
+
+- Otonom modda OpenDive, uygulama içindeki rutin bir görev için modelin önerdiği beklenmedik sistem komutunu çalıştırmaz. Bir kez ekran üzerinden yeni bir plan ister. Tek başına gelen ve hangi işlemi onaylayacağınızı belirtmeyen onay önerisini de yeniden planlar.
+- Sistemde komut çalıştırma, hassas veri paylaşımı ve silme gibi riskli işlemlerde onay korunur. Onayın iletimi başarısız olursa aynı karttan tekrar deneyebilirsiniz. Bir onay başka bir işlem için kullanılamaz.
+- Windows’ta onay kartı odağı almadan tıklanabilir. Girdi gönderilmeden önce asıl pencere ve işlem kimliği doğrulanır. Aynı pencerenin başlığı değişirse planlayıcı uygun olduğunda ekranı yeniden değerlendirir. Gerçekten başka bir pencereye geçerseniz girdi durur.
+- “Projeler bağlantısına tıkla”, “Oluştur düğmesine tıkla” veya “Gelen Kutusu sekmesine geç” komutlarında OpenDive, işletim sisteminin sunduğu görünür denetimlerin türünü ve adını eşleştirir. Aynı adda iki eşleşme varsa seçim ister. Tarayıcı tüm denetimleri erişilebilirlik ağacına sunmayabilir.
+- Windows’ta adı belirtilen bir arka plan penceresini sağa veya sola yerleştirme, taşıma, küçültme ve geri yükleme işlemleri odağı almadan yapılabilir. Arka planda serbest klavye ve fare kullanımı desteklenmez.
+- Yerel öğrenme açıksa uygulama ve işlem türüne göre yanıt bekleme süresi ayarlanır. Tekrarlanan sessiz sonuçlarda süre en fazla 780 ms’ye çıkar. Hızlı yanıtlar süreyi yeniden düşürür. Ekran yakalama hataları yavaş yanıt olarak kaydedilmez.
 
 ## Bir işlem ne zaman tamamlanmış sayılır?
 
