@@ -1,6 +1,6 @@
 OpenDive desktop app discovery and activation
 
-Adapted Rust AppsFolder enumeration, COM memory handling and macOS bundle discovery from libs/cua-driver/rust/crates/platform-windows/src/launch_uwp.rs and platform-macos/src/apps/names.rs.
+Adapted Rust AppsFolder enumeration, COM memory handling and macOS bundle discovery from libs/cua-driver/rust/crates/platform-windows/src/launch_uwp.rs, platform-windows/src/win32/installed_apps.rs and platform-macos/src/apps/names.rs.
 https://github.com/trycua/cua/tree/65c84a97cd518173aab66e9f4b4189cd1a353f92
 
 Copyright (c) 2026 Cua AI, Inc.

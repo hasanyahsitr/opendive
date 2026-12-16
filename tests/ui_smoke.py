@@ -1,5 +1,7 @@
 """Run with Vite on port 1420. Desktop commands are stubbed in Chromium."""
 
+import json
+from pathlib import Path
 import os
 import shutil
 from playwright.sync_api import sync_playwright
@@ -40,6 +42,7 @@ with sync_playwright() as p:
  window.__TAURI_INTERNALS__={transformCallback:f=>f,invoke:async(cmd,a)=>{
  if(cmd==='plugin:event|listen'){handlers[a.event]=a.handler;return 1}
  if(cmd==='get_settings')throw Error('use defaults');
+ if(cmd==='list_gemini_models'){calls.push(cmd);return ['gemini-from-api']}
  if(cmd==='diagnostics'||cmd==='learning_summary')return [];
  if(cmd==='mcp_session')return a.enabled?{url:"http://127.0.0.1:12121/mcp",token:"private-secret"}:null;
  if(cmd==='save_settings_cmd'){window.saved=a.settings;throw Error("stubbed save")}
@@ -52,6 +55,13 @@ with sync_playwright() as p:
     page.set_viewport_size({"width": 540, "height": 660})
     page.goto("http://localhost:1420/?window=settings")
     page.get_by_text("English", exact=True).click()
+    page.wait_for_function('!!handlers["settings:updated"]')
+    page.evaluate("""fire("settings:updated",{configured_providers:{gemini:true},masked_keys:{gemini:"***"},model_speed:"balanced",mode:"autonomous",mouse_speed:"fast",voice_reply_enabled:false,hands_free_steering:false,tts_voice:"auto",confirm_sensitive_actions:true})""")
+    assert page.evaluate("!calls.includes('list_gemini_models')")
+    page.get_by_text("List models from API", exact=True).click()
+    page.get_by_label("Gemini models").select_option("gemini-from-api")
+    assert page.locator('input[value="gemini-from-api"]').count() == 1
+    print("On-demand Gemini discovery and selection OK")
     page.get_by_text("ChatGPT", exact=True).click()
     assert not page.locator("input[type=password]").count()
     page.get_by_text("Check sign-in", exact=True).click()
@@ -70,6 +80,8 @@ with sync_playwright() as p:
     page.set_viewport_size({"width": 380, "height": 356})
     page.goto("http://localhost:1420/?window=command")
     page.wait_for_selector("button")
+    if "-" in json.loads(Path("package.json").read_text())["version"]:
+        page.get_by_test_id("test-version").wait_for()
     page.wait_for_function('!!handlers["agent:confirmation-required"] && !!handlers["mcp:closed"]')
     page.evaluate("""fire("agent:confirmation-required",{id:11,run_id:0,reasons:["MCP request"],actions:[],window_title:"",overlay_text:"Review this task"})""")
     page.get_by_text("Review this task",exact=True).wait_for()

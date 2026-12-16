@@ -140,6 +140,10 @@ pub fn choose_thinking_budget(
         "paint",
         "diyagram",
         "tasarla",
+        "hazırla",
+        "araştır",
+        "design",
+        "research",
         "kaç",
         "kac",
         "istatistik",
@@ -239,6 +243,11 @@ NATIVE OS & SHELL TOOLS:
 - Only propose run_shell for an explicitly requested command. Never use shell, Start menu typing, the clipboard or files to draw in Paint.
 - OS/Media controls: `{{"type":"system_control","command":"volume_up|volume_down|volume_mute|volume_set|media_play_pause|media_next|media_prev|brightness_set|dark_mode|light_mode","value":50}}`.
 - Clipboard: `{{"type":"clipboard_read"}}` and `{{"type":"clipboard_write","text":"..."}}`.
+
+TASK CONTROL:
+- Identify the requested deliverable and its observable acceptance criteria before acting. Ask for missing information that changes the result. Use provided context and relevant public references for factual work. Do not invent research.
+- Choose the shortest reliable next step. After navigation, modal changes or switching apps, wait for a new observation. Never batch actions that depend on a screen that is not yet visible.
+- Compare the latest observation with expected progress. If a method fails, use a different verified route, never repeat a possibly completed submission. Finish only with evidence for each requested result. Opening a template, search result or editor is only an intermediate step. Distinguish drafts, saved files and published output.
 
 SAFETY & COMPLETION RULES:
 - Do not request approval for routine navigation, typing a search, or drawing. Never put action JSON, shell code, or internal tool output into overlay_text.
@@ -1144,6 +1153,82 @@ pub fn resolve_openai_voice(pref: &str) -> &'static str {
         .copied()
         .find(|v| v.eq_ignore_ascii_case(trimmed))
         .unwrap_or("coral")
+}
+
+// List candidates on demand. Listing does not guarantee image input or quota.
+fn gemini_candidates(page: &Value) -> impl Iterator<Item = &str> {
+    page["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["name"].as_str()?.strip_prefix("models/")?;
+            (id.starts_with("gemini-")
+                && id.len() <= 90
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+                && ![
+                    "tts",
+                    "audio",
+                    "image",
+                    "embedding",
+                    "robotics",
+                    "computer-use",
+                    "live",
+                    "deep-research",
+                ]
+                .iter()
+                .any(|part| id.contains(part))
+                && m["supportedGenerationMethods"]
+                    .as_array()?
+                    .iter()
+                    .any(|method| method == "generateContent"))
+            .then_some(id)
+        })
+}
+
+pub async fn gemini_models(secrets: &dyn SecretStore) -> Result<Vec<String>, &'static str> {
+    let key = read_nonempty_key(secrets, ProviderKind::Gemini).ok_or("key")?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| "network")?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut next = String::new();
+    for _ in 0..3 {
+        let mut request = client
+            .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
+            .header("x-goog-api-key", &key);
+        if !next.is_empty() {
+            request = request.query(&[("pageToken", &next)]);
+        }
+        let response = request.send().await.map_err(|_| "network")?;
+        match response.status().as_u16() {
+            200 => {}
+            400 | 401 | 403 => return Err("key"),
+            _ => return Err("network"),
+        }
+        let page: Value = response.json().await.map_err(|_| "network")?;
+        ids.extend(gemini_candidates(&page).map(str::to_owned));
+        let Some(token) = page["nextPageToken"].as_str().filter(|s| !s.is_empty()) else {
+            break;
+        };
+        next = token.to_owned();
+    }
+    Ok(ids.into_iter().collect())
+}
+
+#[test]
+fn only_list_text_generation_candidates() {
+    let models=["gemini-pro","gemini-tts","gemini-flash-image","gemini-audio","gemini-abc/other","gemini-embedding","gemma","gemini-chat"].map(|id|json!({
+        "name":format!("models/{id}"),"supportedGenerationMethods":[if id=="gemini-chat"{"countTokens"}else{"generateContent"}]
+    }));
+    assert_eq!(
+        gemini_candidates(&json!({"models":models})).collect::<Vec<_>>(),
+        ["gemini-pro"]
+    );
 }
 
 fn read_nonempty_key(secrets: &dyn SecretStore, kind: ProviderKind) -> Option<String> {

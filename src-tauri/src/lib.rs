@@ -6,6 +6,7 @@ mod clock;
 mod codex;
 pub mod coords;
 mod decide;
+mod design;
 #[cfg(all(test, target_os = "windows"))]
 mod desktop_timing;
 mod feedback;
@@ -16,6 +17,7 @@ mod mcp;
 mod photo;
 pub mod platform_win;
 pub mod providers;
+mod recovery;
 pub mod safety;
 pub mod schema;
 pub mod settings;
@@ -210,6 +212,17 @@ async fn resolve_mcp(
 async fn codex_status(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, &["settings"])?;
     codex::status().await.map_err(|e| e.user_safe_message())
+}
+
+#[tauri::command]
+async fn list_gemini_models(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    require_window(&window, &["settings"])?;
+    providers::gemini_models(state.secrets.as_ref())
+        .await
+        .map_err(String::from)
 }
 
 #[tauri::command]
@@ -833,7 +846,11 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::with_id("opendive-tray")
                 .menu(&tray_menu)
-                .tooltip("OpenDive")
+                .tooltip(format!(
+                    "{} {}",
+                    app.package_info().name,
+                    app.package_info().version
+                ))
                 .on_menu_event(|app_handle, event| {
                     let id = event.id.as_ref();
                     match id {
@@ -1053,6 +1070,7 @@ pub fn run() {
             mcp_session,
             resolve_mcp,
             codex_status,
+            list_gemini_models,
             set_api_key,
             delete_api_key,
             submit_prompt,

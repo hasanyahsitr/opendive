@@ -1,3 +1,4 @@
+import { version } from "../../package.json";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Square, Volume2, X } from "lucide-react";
@@ -583,11 +584,16 @@ export function CommandBar() {
           </>
         )}
 
+        {version.includes("-") && (
+          <span data-testid="test-version" className="absolute bottom-1 pointer-events-none rounded-full bg-slate-950 px-2 py-0.5 text-[10px] font-semibold text-teal-200 ring-1 ring-teal-300/40">
+            TEST {version}
+          </span>
+        )}
         {/* Main 58x58 Dots Orb */}
         <div
           role="button"
           tabIndex={0}
-          title={t.orbTooltip}
+          title={`OpenDive ${version} · ${t.orbTooltip}`}
           onPointerDown={handleOrbPointerDown}
           onPointerMove={handleOrbPointerMove}
           onPointerUp={handleOrbPointerUp}

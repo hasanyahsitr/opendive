@@ -12,6 +12,8 @@ pub enum Interaction {
     Scroll,
     Key,
     Drag,
+    PageUp,
+    PageDown,
 }
 impl Interaction {
     pub fn from_batch(actions: &[AgentAction]) -> Option<Self> {
@@ -34,6 +36,8 @@ impl Interaction {
             Self::Scroll => "ui:scroll",
             Self::Key => "ui:key",
             Self::Drag => "ui:drag",
+            Self::PageUp => "ui:pageup",
+            Self::PageDown => "ui:pagedown",
         }
     }
 }
@@ -73,19 +77,63 @@ impl Probe {
             pixels: sample(img).collect(),
         }
     }
-    fn changed(&self, img: &RgbaImage, bounds: MonitorBounds) -> Option<bool> {
-        if bounds != self.bounds || img.dimensions() != (bounds.width, bounds.height) {
-            return None;
-        }
-        Some(
-            self.pixels
+    pub fn same_frame(&self, other: &Probe) -> bool {
+        self.bounds == other.bounds
+            && self.pixels.len() == other.pixels.len()
+            && self
+                .pixels
                 .iter()
-                .zip(sample(img))
-                .filter(|(a, b)| a.iter().zip(b).any(|(&x, &y)| x.abs_diff(y) > 24))
+                .zip(&other.pixels)
+                .filter(|(a, b)| a.iter().zip(b.iter()).any(|(&x, &y)| x.abs_diff(y) > 24))
                 .take(8)
                 .count()
-                == 8,
-        )
+                < 8
+    }
+
+    // Require a response close to the click, or changes across several
+    // independent regions. A remote blinking cursor is not a click result.
+    fn changed(
+        &self,
+        img: &RgbaImage,
+        bounds: MonitorBounds,
+        point: Option<(u16, u16)>,
+    ) -> Option<bool> {
+        if bounds != self.bounds
+            || img.dimensions() != (bounds.width, bounds.height)
+            || bounds.width == 0
+            || bounds.height == 0
+        {
+            return None;
+        }
+        let target = point.map(|(x, y)| {
+            let (u, v) = crate::coords::normalized_to_screen(x, y, &bounds);
+            ((u - bounds.origin_x) as u32, (v - bounds.origin_y) as u32)
+        });
+        let cols = bounds.width.div_ceil(6);
+        let mut nearby = 0;
+        let mut tiles = [0u8; 16];
+        let mut active = 0;
+        for (i, (a, b)) in self.pixels.iter().zip(sample(img)).enumerate() {
+            if !a.iter().zip(b).any(|(&x, y)| x.abs_diff(y) > 24) {
+                continue;
+            }
+            let (x, y) = ((i as u32 % cols) * 6, (i as u32 / cols) * 6);
+            if target.is_none_or(|(u, v)| x.abs_diff(u) <= 84 && y.abs_diff(v) <= 64) {
+                nearby += 1;
+                if nearby >= 8 {
+                    return Some(true);
+                }
+            }
+            let tile = &mut tiles[((y * 4 / bounds.height) * 4 + x * 4 / bounds.width) as usize];
+            *tile = tile.saturating_add(1);
+            if *tile == 16 {
+                active += 1;
+            }
+            if active >= 5 {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
     /// Recheck a small unannotated patch before executing a delayed pixel
     /// click. Ignore animation elsewhere on the page.
@@ -115,9 +163,17 @@ impl Probe {
             .is_ok_and(|(img, b, idx, ..)| idx == index && self.target_matches(&img, b, x, y))
     }
 
-    pub fn observe(&self, index: usize, budget_ms: u64, cancel: &CancellationToken) -> Effect {
+    pub fn observe(
+        &self,
+        index: usize,
+        budget_ms: u64,
+        cancel: &CancellationToken,
+        point: Option<(u16, u16)>,
+        grace: bool,
+    ) -> Effect {
         let start = Instant::now();
-        for time in [30, budget_ms / 2, budget_ms] {
+        let limit = if grace { budget_ms.max(500) } else { budget_ms };
+        for time in [30, budget_ms / 2, budget_ms, limit] {
             if cancel.is_cancelled() {
                 return Effect::Unknown;
             }
@@ -131,12 +187,12 @@ impl Probe {
             if idx != index {
                 return Effect::Unknown;
             }
-            match self.changed(&img, b) {
+            match self.changed(&img, b, point) {
                 Some(true) => return Effect::Changed(start.elapsed().as_millis() as u64),
                 None => return Effect::Unknown,
                 Some(false) => {}
             }
-            if start.elapsed() >= Duration::from_millis(budget_ms) {
+            if start.elapsed() >= Duration::from_millis(limit) {
                 break;
             }
         }
@@ -216,7 +272,12 @@ pub fn repeated_input(previous: &[AgentAction], next: &[AgentAction]) -> bool {
                 | DoubleClick { x: u, y: v, .. }
                 | RightClick { x: u, y: v, .. },
             ) => x.abs_diff(*u) <= 3 && y.abs_diff(*v) <= 3,
-            (Hotkey { keys: x }, Hotkey { keys: y }) => x == y,
+            (Hotkey { keys: x }, Hotkey { keys: y }) => {
+                x == y
+                    || x.iter()
+                        .map(|k| crate::keys::parse_canonical_key(k))
+                        .eq(y.iter().map(|k| crate::keys::parse_canonical_key(k)))
+            }
             _ => false,
         })
     })
@@ -235,14 +296,17 @@ mod tests {
         let mut img = RgbaImage::from_pixel(640, 480, image::Rgba([252; 4]));
         let p = Probe::new(&img, b);
         img.put_pixel(0, 0, image::Rgba([0; 4]));
-        assert_eq!(p.changed(&img, b), Some(false));
+        assert_eq!(p.changed(&img, b, None), Some(false));
         for x in 18..45 {
             for y in 120..144 {
                 img.put_pixel(x, y, image::Rgba([50; 4]));
             }
         }
-        assert_eq!(p.changed(&img, b), Some(true));
+        assert_eq!(p.changed(&img, b, None), Some(true));
         assert!(p.target_matches(&img, b, 850, 900));
+        assert_eq!(p.changed(&img, b, Some((850, 900))), Some(false));
+        assert_eq!(p.changed(&img, b, Some((50, 260))), Some(true));
+        assert!(!p.same_frame(&Probe::new(&img, b)));
         for x in 0..90 {
             for y in 90..180 {
                 img.put_pixel(x, y, image::Rgba([5; 4]));
@@ -250,10 +314,10 @@ mod tests {
         }
         assert!(!p.target_matches(&img, b, 45, 275));
         b.origin_x = 10;
-        assert_eq!(p.changed(&img, b), None);
+        assert_eq!(p.changed(&img, b, None), None);
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert_eq!(p.observe(0, 200, &cancel), Effect::Unknown);
+        assert_eq!(p.observe(0, 200, &cancel, None, false), Effect::Unknown);
     }
     #[test]
     fn cycles_redirect_once_then_stop_but_changing_pages_can_continue() {

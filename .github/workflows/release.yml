@@ -212,6 +212,6 @@ jobs:
           sha256sum *.exe > SHA256SUMS.txt
           echo "::notice::$(cat SHA256SUMS.txt)"
           gh release create "internal-windows-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --draft --target "$GITHUB_SHA" \
-            --repo "$GITHUB_REPOSITORY" --title "OpenDive Test 0.6.4-0 · Windows only · Do not publish" \
+            --repo "$GITHUB_REPOSITORY" --title "OpenDive Test 0.6.4-1 · Windows only · Do not publish" \
             --notes "Unpublished Windows app discovery and Paint validation build. Unsigned. Do not publish this draft." \
             *.exe SHA256SUMS.txt

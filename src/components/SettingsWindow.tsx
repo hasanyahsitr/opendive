@@ -1,3 +1,4 @@
+import { version } from "../../package.json";
 import { useCallback, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -105,6 +106,9 @@ export function SettingsWindow() {
   const [checking, setChecking] = useState(false);
   const [codexMessage, setCodexMessage] = useState("");
   const [keyInput, setKeyInput] = useState("");
+  const [catalog, setCatalog] = useState<string[] | null>(null);
+  const [listing, setListing] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -234,6 +238,21 @@ export function SettingsWindow() {
     }));
   };
 
+  const loadModels = async () => {
+    setListing(true);
+    setCatalogError("");
+    setCatalog(null);
+    try {
+      setCatalog(await invokeCmd<string[]>("list_gemini_models"));
+    } catch (err) {
+      setCatalogError(String(err) === "key"
+        ? (tr ? "Kayıtlı anahtarı ve API erişimini kontrol et." : "Check your saved key and API access.")
+        : (tr ? "Liste alınamadı. Tekrar dene." : "Could not load models. Try again."));
+    } finally {
+      setListing(false);
+    }
+  };
+
   const hideWindow = async () => {
     if (!isTauriRuntime()) return;
     await getCurrentWindow()
@@ -243,6 +262,8 @@ export function SettingsWindow() {
 
   const handleSaveKey = async () => {
     if (!keyInput.trim()) return;
+    setCatalog(null);
+    setCatalogError("");
     setKeyBusy(true);
     setKeyError(null);
     try {
@@ -260,6 +281,8 @@ export function SettingsWindow() {
   };
 
   const handleRemoveKey = async () => {
+    setCatalog(null);
+    setCatalogError("");
     setKeyBusy(true);
     setKeyError(null);
     try {
@@ -343,6 +366,12 @@ export function SettingsWindow() {
   return (
     <div className="h-full min-h-0 w-full bg-[#141417] text-[#f5f5f7] flex flex-col">
       <div className="flex-1 min-h-0 overflow-y-auto opendive-scroll px-5 py-4 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          OpenDive
+          <span className="rounded bg-teal-300/10 px-2 py-0.5 text-xs text-teal-200">
+            {version.includes("-") ? "TEST " : "v"}{version}
+          </span>
+        </div>
         {/* Top Row: Mode & Language */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1.5">
@@ -526,6 +555,27 @@ export function SettingsWindow() {
                 </button>
               ))}
             </div>
+            {activeProv === "gemini" && isConfigured && (
+              <div className="space-y-1 text-[11px] text-white/70">
+                <button type="button" className="text-cyan-300 disabled:opacity-50"
+                  disabled={listing || keyBusy || !!keyInput.trim()} onClick={loadModels}>
+                  {listing ? (tr ? "Yükleniyor…" : "Loading…")
+                    : (tr ? "API’den modelleri getir" : "List models from API")}
+                </button>
+                {catalogError && <p role="alert">{catalogError}</p>}
+                {catalog && (catalog.length ? <>
+                  <select aria-label={tr ? "Gemini modelleri" : "Gemini models"}
+                    className="block w-full rounded bg-zinc-900 p-1 text-white"
+                    value={catalog.includes(currentModel) ? currentModel : ""}
+                    onChange={e => setModel(e.target.value)}>
+                    <option disabled value="">{tr ? "Model seç" : "Select a model"}</option>
+                    {catalog.map(id => <option key={id} value={id}>{id}</option>)}
+                  </select>
+                  <p>{tr ? "Liste metin üreten modelleri gösterir. Görüntü desteği ve kota ayrıca gerekli."
+                    : "Text generation candidates. Screen input support and quota are also required."}</p>
+                </> : <p>{tr ? "Uygun model bulunamadı." : "No matching models found."}</p>)}
+              </div>
+            )}
           </div>
 
           {activeProv === "chatgpt" ? (

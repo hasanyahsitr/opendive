@@ -196,6 +196,8 @@ fn get_ax_rect(el: AXUIElementRef) -> Option<(i32, i32, i32, i32)> {
 fn is_interactive_role(role: &str) -> Option<&'static str> {
     match role {
         "AXImage" => Some("Image"),
+        "AXWebArea" => Some("WebArea"),
+        "AXScrollArea" => Some("ScrollArea"),
         "AXButton" => Some("Button"),
         "AXTextField" => Some("TextField"),
         "AXTextArea" => Some("TextArea"),
@@ -301,7 +303,11 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
                             if !name.is_empty()
                                 || matches!(
                                     role_raw.as_str(),
-                                    "AXTextField" | "AXTextArea" | "AXSearchField"
+                                    "AXTextField"
+                                        | "AXTextArea"
+                                        | "AXSearchField"
+                                        | "AXWebArea"
+                                        | "AXScrollArea"
                                 )
                             {
                                 let (x, y, w, h) = rect_to_normalized(l, t, r, b, bounds);

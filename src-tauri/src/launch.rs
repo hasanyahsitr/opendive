@@ -285,6 +285,11 @@ impl Launches {
             None => action.key().into(),
         }
     }
+    pub fn prefers_page(&self, page: crate::recovery::Page, scope: &str) -> bool {
+        self.samples
+            .get(&Self::response_key(page.kind(), Some(scope)))
+            .is_some_and(|s| s.successes >= 2 && s.misses == 0)
+    }
     pub fn response_budget(
         &self,
         action: crate::feedback::Interaction,
@@ -320,7 +325,9 @@ impl Launches {
                 }
                 self.save_sample(key, Some(ms))
             }
-            Effect::Quiet if self.samples.contains_key(&key) => self.save_sample(key, None),
+            Effect::Quiet | Effect::Unknown if self.samples.contains_key(&key) => {
+                self.save_sample(key, None)
+            }
             _ => {}
         }
     }
@@ -538,6 +545,21 @@ mod tests {
         Target::from_action(&AgentAction::OpenUrl { url: url.into() })
             .unwrap()
             .unwrap()
+    }
+    #[test]
+    fn page_preferences_are_scoped_directional_and_reversible() {
+        use crate::{feedback::Effect, recovery::Page};
+        let d = tempfile::tempdir().unwrap();
+        let mut l = Launches::new(d.path().join("test.json"));
+        for _ in 0..2 {
+            assert!(!l.prefers_page(Page::Down, "viewer"));
+            l.observe_response(Page::Down.kind(), Effect::Changed(120), Some("viewer"));
+        }
+        assert!(l.prefers_page(Page::Down, "viewer"));
+        assert!(!l.prefers_page(Page::Down, "editor"));
+        assert!(!l.prefers_page(Page::Up, "viewer"));
+        l.observe_response(Page::Down.kind(), Effect::Unknown, Some("viewer"));
+        assert!(!l.prefers_page(Page::Down, "viewer"));
     }
     #[test]
     fn response_timings_are_bounded_persistent_and_resettable() {

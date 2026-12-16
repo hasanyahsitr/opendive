@@ -81,6 +81,54 @@ pub fn bundle(roots: &[PathBuf], name: &str) -> Result<Option<PathBuf>, String> 
     }))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn shortcuts(roots: &[std::path::PathBuf], name: &str) -> Vec<std::path::PathBuf> {
+    let mut queue: std::collections::VecDeque<_> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    let mut found = Vec::new();
+    let mut remaining = 4096;
+    // Inspect only the two Programs roots. Never follow junctions or pick
+    // a partially enumerated set if the scan exceeds the bound.
+    while let Some((folder, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if remaining == 0 {
+                return Vec::new();
+            }
+            remaining -= 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if entry
+                    .metadata()
+                    .map_or(true, |m| m.file_attributes() & 0x400 != 0)
+                {
+                    continue;
+                }
+            }
+            let path = entry.path();
+            if kind.is_dir() && depth < 3 {
+                queue.push_back((path, depth + 1));
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| key(s) == key(name))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(target_os = "windows")]
 pub mod windows_catalog {
     use std::{
@@ -118,17 +166,62 @@ pub mod windows_catalog {
         unsafe { CoTaskMemFree(Some(p.0 as *const core::ffi::c_void)) };
         s
     }
-    fn enumerate() -> windows::core::Result<Entries> {
-        struct Apartment;
-        impl Drop for Apartment {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() }
-            }
+    // Adapted from Cua win32/installed_apps.rs. Resolve only matching
+    // shortcuts. Never replay shortcut arguments or launch an interpreter.
+    fn shortcut_exe(name: &str) -> Result<Option<String>, String> {
+        use windows::Win32::{
+            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM},
+            UI::Shell::{
+                FOLDERID_CommonPrograms, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath,
+                ShellLink, KF_FLAG_DEFAULT,
+            },
+        };
+        let roots: Vec<_> = [FOLDERID_Programs, FOLDERID_CommonPrograms]
+            .iter()
+            .filter_map(|id| unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok())
+            .map(take)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect();
+        super::unique(
+            super::shortcuts(&roots, name)
+                .into_iter()
+                .filter_map(|shortcut| {
+                    let link: IShellLinkW =
+                        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+                    let file: IPersistFile = link.cast().ok()?;
+                    let path = HSTRING::from(shortcut.to_str()?);
+                    unsafe { file.Load(PCWSTR(path.as_ptr()), STGM(0)) }.ok()?;
+                    let mut buf = vec![0u16; 32768];
+                    unsafe { link.GetPath(&mut buf, std::ptr::null_mut(), 0) }.ok()?;
+                    let exe = String::from_utf16(&buf[..buf.iter().position(|&c| c == 0)?]).ok()?;
+                    let path = std::path::Path::new(&exe);
+                    (path.is_absolute()
+                        && !exe.starts_with(r"\")
+                        && path
+                            .file_name()?
+                            .to_str()?
+                            .eq_ignore_ascii_case(&format!("{}.exe", super::key(name)))
+                        && path.is_file())
+                    .then_some(exe)
+                }),
+        )
+    }
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
         }
+    }
+    fn initialize() -> windows::core::Result<Apartment> {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         }
-        let _apartment = Apartment;
+        Ok(Apartment)
+    }
+    fn enumerate() -> windows::core::Result<Entries> {
+        let _apartment = initialize()?;
         let folder_path = HSTRING::from("shell:AppsFolder");
         let folder: IShellItem = unsafe {
             SHCreateItemFromParsingName(PCWSTR(folder_path.as_ptr()), None::<&IBindCtx>)?
@@ -227,6 +320,22 @@ pub mod windows_catalog {
                 return Ok(path.to_str().map(String::from));
             }
         }
+        if !paths.is_empty() {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let query = name.to_owned();
+            // A redirected Start Menu can be slow. A read-only worker may
+            // finish late, but only the calling thread can launch anything.
+            let _ = std::thread::Builder::new().spawn(move || {
+                if let Ok(_sta) = initialize() {
+                    let _ = sender.send(shortcut_exe(&query));
+                }
+            });
+            if let Ok(found) = receiver.recv_timeout(Duration::from_millis(550)) {
+                if let Some(exe) = found? {
+                    return Ok(Some(exe));
+                }
+            }
+        }
         super::registered(name, catalog(cancel)?.as_slice())
     }
 
@@ -263,6 +372,27 @@ mod tests {
         assert!(registered("capcut", &entries).unwrap().is_some());
         entries.push(("CAPCUT".into(), "different".into()));
         assert!(registered("capcut", &entries).is_err());
+    }
+    #[test]
+    fn start_menu_uses_exact_shortcuts_in_both_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let folders = [temp.path().join("common"), temp.path().join("user")];
+        for dir in &folders {
+            std::fs::create_dir_all(dir.join("Studio")).unwrap();
+        }
+        for file in ["Canva.LNK", "Canva uninstall.lnk", "Canva.exe", "Canva.url"] {
+            std::fs::write(folders[0].join("Studio").join(file), []).unwrap();
+        }
+        std::fs::write(folders[1].join("CapCut.lnk"), []).unwrap();
+        assert_eq!(
+            shortcuts(&folders, "canva"),
+            vec![folders[0].join("Studio/Canva.LNK")]
+        );
+        assert_eq!(
+            shortcuts(&folders, "cap cut"),
+            vec![folders[1].join("CapCut.lnk")]
+        );
+        assert!(shortcuts(&folders, "cap").is_empty());
     }
     #[test]
     fn nested_macos_bundles_are_exact_and_unique() {

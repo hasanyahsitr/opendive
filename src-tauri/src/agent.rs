@@ -1,5 +1,6 @@
 use crate::feedback::{Effect, Interaction, Probe};
 use crate::launch::{Launches, Outcome, Target};
+use crate::recovery::{self, Next, Page, Recovery};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -721,6 +722,7 @@ pub struct AgentRuntime {
     pub(crate) launches: Mutex<Launches>,
     choices: StdMutex<crate::decide::Choices>,
     diagnostics: StdMutex<VecDeque<String>>,
+    brief: StdMutex<Option<(Instant, String)>>,
     submissions: Mutex<()>,
     dedup: Arc<StdMutex<FrameDeduplicator>>,
     llm: LlmClient,
@@ -751,6 +753,7 @@ impl AgentRuntime {
             last_esc_ms,
             capture_excluded: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
+            brief: StdMutex::new(None),
             submissions: Mutex::new(()),
 
             diagnostics: StdMutex::new(VecDeque::new()),
@@ -795,6 +798,7 @@ impl AgentRuntime {
     pub async fn clear_history(&self) {
         self.forget_choices();
         self.diagnostics.lock().unwrap().clear();
+        self.brief.lock().unwrap().take();
         self.history.lock().await.clear();
         self.dedup.lock().unwrap().invalidate();
         self.ws_bridge.clear_dom_snapshot().await;
@@ -897,6 +901,15 @@ impl AgentRuntime {
             .is_autonomous
             .store(mode == AgentMode::Autonomous, Ordering::SeqCst);
 
+        let previous = self.brief.lock().unwrap().take();
+        let trimmed = if external.is_none() && mode == AgentMode::Autonomous {
+            previous
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+                .and_then(|(_, goal)| crate::design::follow_up(&goal, &trimmed))
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
         // Emit immediate <10ms phase update before spawning loop
         let init_detail = if lang.eq_ignore_ascii_case("tr") {
             "Ekran alınıyor...".to_string()
@@ -1036,7 +1049,10 @@ impl AgentRuntime {
         let mut clock_drawn = false;
         let mut last_step_had_gui = false;
         let mut last_effect: Option<Effect> = None;
-        let mut unverified_actions = Vec::new();
+        let mut design = crate::design::Draft::default();
+        let mut new_goal = true;
+        let mut recovery = Recovery::default();
+        let mut page_retry: Option<(Page, crate::ui_tree::UiTreeSnapshot, Probe, isize)> = None;
         let mut last_action_sig = String::new();
         let mut repeated_sig_count: usize = 0;
         let mut progress = crate::feedback::Progress::default();
@@ -1058,7 +1074,10 @@ impl AgentRuntime {
                 clock_drawn = false;
                 last_step_had_gui = false;
                 last_effect = None;
-                unverified_actions.clear();
+                design = crate::design::Draft::default();
+                new_goal = true;
+                recovery = Recovery::default();
+                page_retry = None;
                 let mut hist = self.history.lock().await;
                 hist.push(ConversationTurn {
                     role: "user".to_string(),
@@ -1073,6 +1092,32 @@ impl AgentRuntime {
             let current_settings = self.settings.read().await.clone();
             let is_tr = current_settings.language.eq_ignore_ascii_case("tr");
 
+            let designing = current_settings.mode == AgentMode::Autonomous
+                && crate::design::requested(&active_goal);
+            if new_goal
+                && designing
+                && crate::design::needs_brief(&active_goal)
+                && current_settings.custom_instructions.trim().is_empty()
+            {
+                let text = crate::design::question(is_tr);
+                *self.brief.lock().unwrap() = Some((Instant::now(), active_goal.clone()));
+                self.history.lock().await.push(ConversationTurn {
+                    role: "assistant".into(),
+                    content: text.clone(),
+                });
+                let _ = app.emit_to(
+                    "command-bar",
+                    "agent:reply",
+                    AgentReplyEvent {
+                        text,
+                        speak: true,
+                        timestamp_ms: now_ms(),
+                    },
+                );
+                complete = true;
+                break;
+            }
+            new_goal = false;
             if step == 1
                 && current_settings.mode == AgentMode::Autonomous
                 && installed_count_request(&active_goal)
@@ -1257,15 +1302,16 @@ impl AgentRuntime {
             let format = current_settings.capture_format;
             let requested_mon = active_monitor_idx;
             let prev_bounds = last_bounds;
-            let local_input =
-                (step == 1 && pending_tool_outputs.is_empty() && !declines_launch(&active_goal))
-                    .then(|| {
-                        (
-                            active_goal.clone(),
-                            current_settings.clone(),
-                            Arc::clone(&self),
-                        )
-                    });
+            let local_input = ((step == 1 || page_retry.is_some())
+                && pending_tool_outputs.is_empty()
+                && !declines_launch(&active_goal))
+            .then(|| {
+                (
+                    active_goal.clone(),
+                    current_settings.clone(),
+                    Arc::clone(&self),
+                )
+            });
 
             let perception = tokio::task::spawn_blocking(move || {
                 let focus_pt = focused_window_center();
@@ -1334,7 +1380,7 @@ impl AgentRuntime {
                 }
             }
 
-            let (local_plan, frame, ui_tree, chosen_idx, monitors, visible_windows, probe) =
+            let (local_plan, frame, mut ui_tree, chosen_idx, monitors, visible_windows, probe) =
                 match perception {
                     Ok(Ok(tuple)) => tuple,
                     Ok(Err(err)) => {
@@ -1406,8 +1452,12 @@ impl AgentRuntime {
                     effect.prompt()
                 ));
             }
-            if frame.changed {
-                unverified_actions.clear();
+            if designing {
+                observation.push('\n');
+                observation.push_str(crate::design::INSTRUCTIONS);
+            }
+            if let Some(hint) = recovery.prompt() {
+                observation.push_str(&format!("\n<agent_feedback>{hint}</agent_feedback>"));
             }
             let stuck_score = consecutive_unchanged.max(repeated_sig_count);
             if stuck_score >= 2 {
@@ -1513,7 +1563,19 @@ impl AgentRuntime {
             } else {
                 None
             };
-            let route = quick.as_ref().map_or("planner", |(route, _)| *route);
+            if page_retry.is_some() && !matches!(&quick, Some(("local", _))) {
+                self.emit_error(
+                    &app,
+                    step,
+                    if is_tr {
+                        "Belge değişti. Kaydırmayı durdurdum."
+                    } else {
+                        "Document changed. Stopped scrolling."
+                    },
+                );
+                break;
+            }
+            let mut route = quick.as_ref().map_or("planner", |(route, _)| *route);
             let llm_future = async {
                 if let Some((_, plan)) = quick {
                     return Ok(plan);
@@ -1541,7 +1603,7 @@ impl AgentRuntime {
                 }
                 res = self.await_vision(&app,step,&current_settings,deadline,llm_future) => res,
             };
-            let llm_ms = llm_start.elapsed().as_millis() as u64;
+            let mut llm_ms = llm_start.elapsed().as_millis() as u64;
 
             let raw_text = match raw_result {
                 Ok(t) => t,
@@ -1663,14 +1725,149 @@ impl AgentRuntime {
                 }
             }
             prepare_turn(&mut parsed, &active_goal, paint.is_some());
-            if crate::feedback::repeated_input(&unverified_actions, &parsed.actions) {
+            if route == "planner" {
+                let is_click = |a: &AgentAction| {
+                    matches!(
+                        a,
+                        AgentAction::Click { .. }
+                            | AgentAction::ClickElement { .. }
+                            | AgentAction::DoubleClick { .. }
+                            | AgentAction::RightClick { .. }
+                    )
+                };
+                // A second click may refer to a UI that does not exist yet.
+                // Re-observe after the first click and gate the new plan again.
+                if parsed.actions.first().is_some_and(is_click)
+                    && parsed.actions.iter().skip(1).any(is_click)
+                {
+                    parsed.actions.truncate(1);
+                    parsed.done = false;
+                    parsed.overlay_text.clear();
+                }
+            }
+            if designing && route == "planner" && recovery.prompt().is_none() {
+                use crate::design::Check;
+                match design.check(&ui_tree, &mut parsed) {
+                    Check::Continue => {}
+                    Check::Verify => {
+                        let check = self.llm.call_vision_model(
+                            &current_settings,
+                            self.secrets.as_ref(),
+                            crate::design::REVIEW,
+                            &[],
+                            &frame.base64_data,
+                            &frame.mime_type,
+                            "Inspect this screenshot only.",
+                            0,
+                        );
+                        let result = tokio::select! {
+                            _=step_token.cancelled()=>continue,
+                            res=self.await_vision(&app,step,&current_settings,tokio::time::Instant::now()+Duration::from_secs(budget),check)=>res,
+                        };
+                        llm_ms = llm_start.elapsed().as_millis() as u64;
+                        match result {
+                            Ok(reply) if design.confirmed(&reply) => {
+                                parsed.overlay_text=if is_tr {"Düzenlediğim metni tasarımın üzerinde doğruladım. Taslağı kontrol edebilirsin."}else{"I verified the edited text on the design. The draft is ready for review."}.into();
+                            }
+                            Ok(_) => {
+                                self.emit_error(&app,step,if is_tr {"Metni tasarımın üzerinde doğrulayamadım. Lütfen taslağı kontrol et."}else{"I could not verify the text on the design. Please check the draft."});
+                                break;
+                            }
+                            Err(err) => {
+                                self.emit_error(
+                                    &app,
+                                    step,
+                                    err.for_stage(
+                                        if is_tr {
+                                            "Tasarım kontrolü"
+                                        } else {
+                                            "Design review"
+                                        },
+                                        is_tr,
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    Check::Replan if step < max_steps => {
+                        pending_tool_outputs.push("Design review incomplete. Inspect the editor. Personalize the design using a separate text edit before finishing. Ask a single question with done=false if more context is needed. Do not repeat existing input.".into());
+                        self.dedup.lock().unwrap().invalidate();
+                        continue;
+                    }
+                    _ => {
+                        self.emit_error(&app,step,if is_tr {"Tasarımın kişiselleştirildiğini doğrulayamadım. Düzenleyicideki metni kontrol edin."}else{"I could not verify a personalized design. Please check the text in the editor."});
+                        break;
+                    }
+                }
+            }
+            let wheel = (route == "local" && current_settings.mode == AgentMode::Autonomous)
+                .then(|| Page::for_wheel(&parsed.actions, &ui_tree))
+                .flatten();
+            let mut page_used = None;
+            if let Some((page, old, reference, hwnd)) = page_retry.take() {
+                if wheel != Some(page)
+                    || Some(hwnd) != original_hwnd
+                    || !recovery::same_document(&old, &ui_tree)
+                    || !reference.same_frame(&probe)
+                {
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Ekran değişti. Tekrar kaydırmadım."
+                        } else {
+                            "Screen changed. I did not scroll again."
+                        },
+                    );
+                    break;
+                }
+                page_used = Some(page);
+                route = "page-retry";
+            } else if let Some(page) = wheel {
+                if current_settings.learning_enabled && original_hwnd.is_some() {
+                    let scope = self.choices.lock().unwrap().scope(&ui_tree);
+                    if let Some(scope) = scope {
+                        if self.launches.lock().await.prefers_page(page, &scope) {
+                            page_used = Some(page);
+                            route = "page-learned";
+                        }
+                    }
+                }
+            }
+            if let Some(page) = page_used {
+                parsed.actions = vec![page.action()];
+            }
+            let reviewing_alternative =
+                recovery.reviewing_alternative() && !parsed.actions.is_empty();
+            match recovery.next(&ui_tree, &parsed.actions) {
+                Next::Proceed => {}
+                Next::Replan if step < max_steps && route == "planner" => {
+                    pending_tool_outputs.push("Rejected duplicate or unsafe retry. No new input sent. Use one different named visible control or stop with no actions.".into());
+                    self.record(format!("#{run_id}.{step} · replan"));
+                    continue;
+                }
+                _ => {
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Sonucu doğrulayamadım. İşlemi tekrarlamadım."
+                        } else {
+                            "Could not verify the result. No repeated input sent."
+                        },
+                    );
+                    break;
+                }
+            }
+            if recovery.prompt().is_some() && parsed.actions.is_empty() {
                 self.emit_error(
                     &app,
                     step,
                     if is_tr {
-                        "Ekranda sonuç doğrulanamadı. Aynı girdiyi tekrar göndermedim."
+                        "İşlemin sonucunu doğrulayamadım. Ekranı kontrol edin."
                     } else {
-                        "No visible result. I stopped before repeating input."
+                        "Could not verify the outcome. Please check the screen."
                     },
                 );
                 break;
@@ -1778,7 +1975,8 @@ impl AgentRuntime {
                 &ui_tree.elements,
                 &ui_tree.window_title,
                 current_settings.confirm_sensitive_actions,
-                matches!(route, "decider" | "learned") && mode_now == AgentMode::Autonomous,
+                (reviewing_alternative || matches!(route, "decider" | "learned"))
+                    && mode_now == AgentMode::Autonomous,
             );
             if safety.blocked {
                 self.set_status(
@@ -1920,13 +2118,67 @@ impl AgentRuntime {
                 if step_token.is_cancelled() {
                     continue;
                 }
-                if !latest.is_ok_and(|live| {
-                    crate::decide::unchanged(&ui_tree, &live, *id)
+                let id = *id;
+                let stable = latest.as_ref().is_ok_and(|live| {
+                    crate::decide::unchanged(&ui_tree, live, id)
                         && (route != "photo"
                             || photo_request.is_some_and(|r| {
-                                r.select(&live) == crate::photo::Selection::One(*id)
+                                r.select(live) == crate::photo::Selection::One(id)
                             }))
-                }) {
+                });
+                let mut relocated = false;
+                if !stable
+                    && !safety.blocked
+                    && photo_request.is_none()
+                    && matches!(route, "local" | "planner")
+                    && matches!(
+                        parsed.actions[0],
+                        AgentAction::ClickElement {
+                            button: None,
+                            double: false,
+                            ..
+                        }
+                    )
+                    && original_hwnd.is_some()
+                    && original_hwnd == platform_win::last_external_hwnd()
+                {
+                    if let Ok(fresh) = latest {
+                        if let Some(new_id) = recovery::relocate(&ui_tree, &fresh, id) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let live =
+                                tokio::task::spawn_blocking(move || read_active_ui_tree(&bounds))
+                                    .await;
+                            if step_token.is_cancelled() {
+                                continue;
+                            }
+                            if live.is_ok_and(|t| {
+                                crate::decide::unchanged(&fresh, &t, new_id)
+                                    && recovery::relocate(&ui_tree, &t, id) == Some(new_id)
+                            }) && original_hwnd == platform_win::last_external_hwnd()
+                            {
+                                parsed.actions[0] = AgentAction::ClickElement {
+                                    id: new_id,
+                                    button: None,
+                                    double: false,
+                                };
+                                if !evaluate_turn(
+                                    &parsed,
+                                    &fresh.elements,
+                                    &fresh.window_title,
+                                    current_settings.confirm_sensitive_actions,
+                                    false,
+                                )
+                                .blocked
+                                {
+                                    ui_tree = fresh;
+                                    relocated = true;
+                                    self.record(format!("#{run_id}.{step} · relocated"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !stable && !relocated {
                     if can_refresh {
                         refreshed_target = true;
                         pending_tool_outputs.push("The target changed before the click. No input was sent. Locate it again in the latest screenshot.".into());
@@ -1939,6 +2191,27 @@ impl AgentRuntime {
                             "Hedef değişti. Tıklama iptal edildi."
                         } else {
                             "The control changed. Click cancelled."
+                        },
+                    );
+                    break;
+                }
+            }
+            if page_used.is_some() {
+                let bounds = frame.monitor;
+                let live = tokio::task::spawn_blocking(move || read_active_ui_tree(&bounds)).await;
+                if step_token.is_cancelled() {
+                    continue;
+                }
+                if original_hwnd != platform_win::last_external_hwnd()
+                    || !live.is_ok_and(|t| recovery::same_document(&ui_tree, &t))
+                {
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Belge odağı değişti. Kaydırmayı durdurdum."
+                        } else {
+                            "Document focus changed. Stopped scrolling."
                         },
                     );
                     break;
@@ -2459,6 +2732,7 @@ impl AgentRuntime {
             let feedback_start = Instant::now();
             if step_had_gui && !step_token.is_cancelled() {
                 if let Some(kind) = Interaction::from_batch(&parsed.actions) {
+                    let kind = page_used.map(Page::kind).unwrap_or(kind);
                     let scope = if current_settings.learning_enabled {
                         self.choices.lock().unwrap().scope(&ui_tree)
                     } else {
@@ -2480,8 +2754,11 @@ impl AgentRuntime {
                     if let Some(pill) = &hidden {
                         let _ = pill.hide();
                     }
+                    let point = recovery::click_point(&parsed.actions, &ui_tree);
+                    let grace = point.is_some() || wheel.is_some();
+                    let reference = probe.clone();
                     let effect = tokio::task::spawn_blocking(move || {
-                        probe.observe(chosen_idx, budget, &token)
+                        reference.observe(chosen_idx, budget, &token, point, grace)
                     })
                     .await
                     .unwrap_or(Effect::Unknown);
@@ -2494,8 +2771,12 @@ impl AgentRuntime {
                     }
                     reaction = Some(effect);
                     last_effect = Some(effect);
-                    if !matches!(effect, Effect::Changed(_)) {
-                        unverified_actions = parsed.actions.clone();
+                    if route == "planner" {
+                        recovery.observe(&ui_tree, &parsed.actions, effect, safety.blocked);
+                        if designing {
+                            design.observe(&ui_tree, &parsed.actions, effect);
+                            self.dedup.lock().unwrap().invalidate();
+                        }
                     }
                     if current_settings.learning_enabled
                         && self.settings.read().await.learning_enabled
@@ -2573,6 +2854,18 @@ impl AgentRuntime {
                 && step_had_gui
                 && !self.coordinator.has_pending_steering()
             {
+                if let (Some(page), Some(Effect::Quiet), Some(hwnd)) =
+                    (wheel, reaction, original_hwnd)
+                {
+                    if route == "local"
+                        && !safety.blocked
+                        && step < max_steps
+                        && latest_mode == AgentMode::Autonomous
+                    {
+                        page_retry = Some((page, ui_tree, probe, hwnd));
+                        continue;
+                    }
+                }
                 if matches!(reaction, Some(Effect::Quiet | Effect::Unknown)) {
                     self.emit_error(
                         &app,

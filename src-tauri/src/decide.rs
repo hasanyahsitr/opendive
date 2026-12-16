@@ -55,7 +55,7 @@ fn target(goal: &str) -> Option<&str> {
 pub fn simple_click(goal: &str) -> bool {
     target(&normalize(goal.trim_end_matches(['.', '!']))).is_some()
 }
-fn eligible(el: &UiElementSummary) -> bool {
+pub(crate) fn eligible(el: &UiElementSummary) -> bool {
     el.enabled
         && !el.name.is_empty()
         && el.name.len() <= 160

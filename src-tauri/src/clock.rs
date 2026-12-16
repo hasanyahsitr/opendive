@@ -658,7 +658,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         #[cfg(target_os = "linux")]
         assert_eq!(
-            probe.observe(0, 105, &cancel),
+            probe.observe(0, 105, &cancel, None, false),
             crate::feedback::Effect::Quiet
         );
         #[cfg(target_os = "linux")]
@@ -692,7 +692,7 @@ mod tests {
         );
         println!("{} edges in {:?}", edges(&strokes).len(), start.elapsed());
         std::thread::sleep(Duration::from_millis(150));
-        let reaction = probe.observe(0, 240, &cancel);
+        let reaction = probe.observe(0, 240, &cancel, None, false);
         let (after, ..) = crate::capture::capture_monitor_raw(Some(0), None).unwrap();
         if let Some(path) = std::env::var_os("OD_CLOCK_SNAPSHOT") {
             after.save(path).unwrap();
