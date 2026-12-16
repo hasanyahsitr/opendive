@@ -1,17 +1,6 @@
-name: OpenDive Cross-Platform Release
-
+name: OpenDive Windows test build
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags:
-      - "v*"
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Existing version tag to rebuild and publish if still unreleased. Leave blank for builds only."
-        type: string
-        required: false
 
 permissions:
   contents: read
@@ -25,7 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -107,9 +95,9 @@ jobs:
 
   build:
     name: Build (${{ matrix.platform }})
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/test/windows-apps-paint-064'
     permissions:
-      contents: read
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -124,7 +112,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -188,72 +175,43 @@ jobs:
           }
           grep -Fq "test result: ok. 1 passed" cli.log
 
-      - name: Build Tauri installers
+      - name: Exercise thin strokes on a disposable Windows desktop
+        if: runner.os == 'Windows'
         shell: bash
-        run: |
-          if [ -n "${{ matrix.target_args }}" ]; then
-            npm run tauri build -- ${{ matrix.target_args }}
-          else
-            npm run tauri build
-          fi
-
-      - name: Stage release bundles
-        shell: bash
-        run: |
-          mkdir -p dist-bundles
-          find src-tauri/target -path "*/release/bundle/*" -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} dist-bundles/ \;
-          ls -lh dist-bundles
-          cd dist-bundles
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            test -s *.exe && test -s *.msi || exit 1
-            sha256sum *.exe *.msi > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          else
-            hdiutil verify *.dmg
-            shasum -a 256 *.dmg > SHA256SUMS.txt
-            shasum -a 256 -c SHA256SUMS.txt
-          fi
-          echo "::notice::$(tr '\n' ' ' < SHA256SUMS.txt)"
-          # The release job builds a single manifest covering both platforms.
-          mv SHA256SUMS.txt "$RUNNER_TEMP"/SHA256SUMS.txt
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: dist-bundles/*
-          if-no-files-found: error
-
-  publish:
-    name: Publish GitHub Release
-    needs: [verify, build]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && startsWith(inputs.release_tag, 'v'))
-    env:
-      VERSION_TAG: ${{ inputs.release_tag || github.ref_name }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
-          persist-credentials: false
-      - name: Download built installers
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Generate SHA-256 checksums
-        working-directory: release-assets
-        run: |
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create and upload GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OD_CLOCK_FAINT: 1
+          OD_CLOCK_ENDPOINTS_ONLY: 1
         run: |
-          test "$VERSION_TAG" = "v$(jq -r .version package.json)"
-          gh release create "$VERSION_TAG" release-assets/* -R "$GITHUB_REPOSITORY" \
-            --verify-tag --title "OpenDive $VERSION_TAG" --notes-file docs/release.md
+          set -eo pipefail
+          python -c "import tkinter"
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib clock_canvas -- --ignored --nocapture 2>&1 | tee canvas.log || {
+            echo "::error::$(tail -n 20 canvas.log | head -c 1400 | tr '\n' ' ')"
+            exit 1
+          }
+          grep -Fq "test result: ok. 1 passed" canvas.log
+
+      - name: Build isolated Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eo pipefail
+          npm run tauri build -- --bundles nsis 2>&1 | tee build.log || {
+            echo "::error::$(tail -n 16 build.log | head -c 1600 | tr '\n' ' ')"
+            exit 1
+          }
+
+      - name: Save in an unpublished draft only
+        if: runner.os == 'Windows' && github.ref == 'refs/heads/test/windows-apps-paint-064'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          cd src-tauri/target/release/bundle/nsis
+          test -s *.exe
+          sha256sum *.exe > SHA256SUMS.txt
+          echo "::notice::$(cat SHA256SUMS.txt)"
+          gh release create "internal-windows-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --draft --target "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" --title "OpenDive Test 0.6.4-0 · Windows only · Do not publish" \
+            --notes "Unpublished Windows app discovery and Paint validation build. Unsigned. Do not publish this draft." \
+            *.exe SHA256SUMS.txt

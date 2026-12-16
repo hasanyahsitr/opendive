@@ -8,7 +8,7 @@ use crate::capture::CaptureFormat;
 use crate::coords::MouseSpeed;
 use crate::schema::OverlayStyle;
 
-const KEYRING_SERVICE: &str = "io.opendive.desktop";
+const KEYRING_SERVICE: &str = "io.opendive.desktop.test";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpenDive",
+  "productName": "OpenDiveTest",
   "version": "0.6.4-0",
-  "identifier": "io.opendive.desktop",
+  "identifier": "io.opendive.desktop.test",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
