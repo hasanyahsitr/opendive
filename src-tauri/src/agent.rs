@@ -404,6 +404,7 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
 /// "Painti aç", "not defteri aç") so they launch without UIA or LLM latency.
 pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
     let norm = simple_target(prompt)?.replace('İ', "i").to_lowercase();
+    let norm = norm.replace('’', "'");
     let cleaned = norm.trim_end_matches('.');
     let stems_match = |stem: &str| {
         cleaned.strip_prefix(stem).is_some_and(|end| {
@@ -427,6 +428,8 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
                     | "'i"
                     | "'ı"
                     | "'ü"
+                    | "'yı"
+                    | "'yi"
             )
         })
     };
@@ -439,6 +442,8 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
             "explorer",
             "Dosya Gezgini",
         ),
+        (&["capcut", "cap cut"], "capcut", "CapCut"),
+        (&["canva"], "canva", "Canva"),
         (&["google chrome"], "chrome", "Chrome"),
         (&["microsoft edge", "msedge"], "edge", "Edge"),
         (
@@ -2778,6 +2783,22 @@ mod tests {
 
     #[test]
     fn test_detect_direct_launch_app_fast_path() {
+        for (prompt, expected) in [
+            ("CapCut’ı aç", "capcut"),
+            ("Cap Cut aç", "capcut"),
+            ("Canva’yı aç", "canva"),
+            ("open Canva", "canva"),
+        ] {
+            assert!(
+                matches!(direct_action(prompt),Some((AgentAction::LaunchApp{app},_)) if app == expected)
+            );
+        }
+        assert!(matches!(
+            direct_action("canva.com aç"),
+            Some((AgentAction::OpenUrl { .. }, _))
+        ));
+        assert!(direct_action("canva açma").is_none());
+        assert!(direct_action("CapCut aç ve videoyu aktar").is_none());
         assert_eq!(
             detect_direct_launch_app("paint aç"),
             Some(("paint".to_string(), "Paint".to_string()))

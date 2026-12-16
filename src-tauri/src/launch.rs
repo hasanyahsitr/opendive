@@ -60,6 +60,8 @@ impl Target {
                         ("control", &["control panel", "denetim masası"])
                     }
                     "spotify" => ("spotify", &["spotify"]),
+                    "capcut" | "cap cut" => ("capcut", &["capcut", "cap cut"]),
+                    "canva" => ("canva", &["canva"]),
                     other => (other, &[]),
                 };
                 Ok(Some(Self {
@@ -460,6 +462,16 @@ impl Desktop for Native {
             // Store Paint may have a localized title. Ignore unrelated browser tabs.
             return platform_win::is_paint_window(w);
         }
+        #[cfg(target_os = "windows")]
+        if matches!(t.key.as_str(), "app:capcut" | "app:canva") {
+            return platform_win::process_image(w.process_id).is_some_and(|path| {
+                let exe = path.rsplit('\\').next().unwrap_or_default();
+                matches!(
+                    (t.key.as_str(), exe),
+                    ("app:capcut", "capcut.exe") | ("app:canva", "canva.exe")
+                )
+            });
+        }
         t.matches(&w.title)
     }
     fn can_observe(&self) -> bool {
@@ -499,7 +511,7 @@ impl Desktop for Native {
             if web {
                 platform_win::open_url_native(&value)
             } else {
-                platform_win::launch_app_native(&value)
+                platform_win::launch_app_cancellable(&value, &token)
             }
             .map(|_| ())
         })

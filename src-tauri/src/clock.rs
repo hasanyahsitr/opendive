@@ -338,7 +338,7 @@ pub fn draw(
         return Ok(first);
     }
     let pos = driver.cursor_location().ok();
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::thread::sleep(std::time::Duration::from_millis(60));
     let stopped = || cancel.load(Ordering::SeqCst) || !autonomous.load(Ordering::SeqCst);
     let visible = !stopped() && check(arc);
     if stopped() {
@@ -348,9 +348,9 @@ pub fn draw(
     }
     if !visible {
         return Err(if tr {
-            "İlk yay görünmedi. Paint’te koyu renkli kalem veya fırça seçin."
+            "İlk yayı doğrulayamadım. Çizimi tekrarlamadan durdum."
         } else {
-            "First arc missing. Select a dark pencil or brush in Paint."
+            "Could not verify the first arc. Stopped without redrawing."
         }
         .into());
     }
@@ -387,11 +387,14 @@ fn ink_visible(
         let (x, y) = crate::coords::normalized_to_screen(p.x, p.y, b);
         (x - b.origin_x, y - b.origin_y)
     };
+    // A subpixel Paint stroke can be a faint one-pixel line at low zoom.
+    // Allow a small raster offset, but keep sampling the segment interiors.
+    let pad = (2.0 * b.scale_factor).ceil().clamp(2., 4.) as i32;
     let ink = |x: i32, y: i32| {
-        (y - 2..=y + 2).any(|py| {
-            (x - 2..=x + 2).any(|px| {
+        (y - pad..=y + pad).any(|py| {
+            (x - pad..=x + pad).any(|px| {
                 img.get_pixel_checked(px as u32, py as u32)
-                    .is_some_and(|pixel| pixel.0[..3].iter().any(|v| *v < 210))
+                    .is_some_and(|pixel| pixel.0[..3].iter().any(|v| *v < 235))
             })
         })
     };
@@ -414,8 +417,8 @@ fn visible(
     b: &crate::coords::MonitorBounds,
     strokes: &[AgentAction],
 ) -> bool {
-    // A solid fill would also match every ink sample. Check a point just
-    // inside the top of the face, away from the numbers and the hands.
+    // A fill must not pass. Check a strip outside the face, inside
+    // the 14 px blank margin reserved by fit_blank, away from the digits.
     let Some(AgentAction::DragPath { points, .. }) = strokes.first() else {
         return false;
     };
@@ -423,14 +426,54 @@ fn visible(
         return false;
     };
     let (x, y) = crate::coords::normalized_to_screen(top.x, top.y, b);
-    let gap = (x - b.origin_x + 9, y - b.origin_y + 10);
-    let clean = img
-        .get_pixel_checked(gap.0 as u32, gap.1 as u32)
-        .is_some_and(|p| p.0[..3].iter().all(|v| *v >= 240));
-    clean
-        && strokes
-            .iter()
-            .all(|a| matches!(a,AgentAction::DragPath{points,..} if ink_visible(img,b,points)))
+    let clean = (-6..=6)
+        .filter(|dx| {
+            img.get_pixel_checked((x - b.origin_x + dx) as u32, (y - b.origin_y - 10) as u32)
+                .is_some_and(|p| p.0[..3].iter().all(|v| *v >= 240))
+        })
+        .count();
+    if clean < 10 {
+        return false;
+    }
+    // draw() sends eight separate edges. Verify the arc as one path, as
+    // for the final outline. An isolated missing sample is not a failed arc.
+    if strokes.len() == 8 {
+        let mut arc = Vec::with_capacity(9);
+        for edge in strokes {
+            let AgentAction::DragPath { points, .. } = edge else {
+                return false;
+            };
+            let [start, end] = points.as_slice() else {
+                return false;
+            };
+            if arc.is_empty() {
+                arc.push(start.clone());
+            }
+            if arc.last() != Some(start) {
+                return false;
+            }
+            arc.push(end.clone());
+        }
+        return ink_visible(img, b, &arc);
+    }
+    strokes
+        .iter()
+        .all(|a| matches!(a,AgentAction::DragPath{points,..} if ink_visible(img,b,points)))
+}
+
+// Retry evidence only. None means a different target or capture failure.
+fn wait_for_ink(mut sample: impl FnMut() -> Option<bool>, mut wait: impl FnMut(u64)) -> bool {
+    for delay in [0, 65, 125, 210] {
+        if delay > 0 {
+            wait(delay);
+        }
+        match sample() {
+            Some(true) => return true,
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    false
 }
 
 pub fn verify(
@@ -440,21 +483,28 @@ pub fn verify(
     expected: crate::coords::MonitorBounds,
     strokes: &[AgentAction],
 ) -> bool {
-    let Ok((img, b, idx, monitors, _)) = crate::capture::capture_monitor_raw(Some(index), None)
-    else {
-        return false;
-    };
-    index == idx
-        && expected == b
-        && crate::platform_win::list_visible_windows(&monitors)
-            .iter()
-            .any(|w| {
-                w.hwnd == hwnd
-                    && w.process_id == pid
-                    && w.is_foreground
-                    && crate::platform_win::is_paint_window(w)
-            })
-        && visible(&img, &b, strokes)
+    wait_for_ink(
+        || {
+            let (img, b, idx, monitors, _) =
+                crate::capture::capture_monitor_raw(Some(index), None).ok()?;
+            if index != idx
+                || expected != b
+                || !crate::platform_win::list_visible_windows(&monitors)
+                    .iter()
+                    .any(|w| {
+                        w.hwnd == hwnd
+                            && w.process_id == pid
+                            && w.is_foreground
+                            && !w.minimized
+                            && crate::platform_win::is_paint_window(w)
+                    })
+            {
+                return None;
+            }
+            Some(visible(&img, &b, strokes))
+        },
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    )
 }
 
 #[cfg(test)]
@@ -545,9 +595,9 @@ mod tests {
         assert!(fit_blank(&img, &b, &w, &request).is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]
-    #[ignore = "Requires a private Xvfb server. Run sh tests/test_clock.sh"]
+    #[ignore = "Requires a private Xvfb server or a disposable hosted Windows desktop"]
     fn clock_canvas() {
         use crate::input::{BatchOutcome, EnigoInputDriver};
         use std::{
@@ -556,14 +606,26 @@ mod tests {
             sync::atomic::AtomicBool,
             time::{Duration, Instant},
         };
-        let display = std::env::var("DISPLAY").unwrap();
-        assert_eq!(std::env::var("OD_TEST_DISPLAY"), Ok(display.clone()));
-        assert!(display.starts_with(':') && std::env::var_os("WAYLAND_DISPLAY").is_none());
-        let mut child = Command::new("python3")
-            .arg("../tests/clock_fixture.py")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let display = std::env::var("DISPLAY").unwrap();
+            assert_eq!(std::env::var("OD_TEST_DISPLAY"), Ok(display.clone()));
+            assert!(display.starts_with(':') && std::env::var_os("WAYLAND_DISPLAY").is_none());
+        }
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        let mut child = Command::new(if cfg!(target_os = "windows") {
+            "python"
+        } else {
+            "python3"
+        })
+        .arg("../tests/clock_fixture.py")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
         let mut reply = BufReader::new(child.stdout.take().unwrap()).lines();
         assert_eq!(reply.next().unwrap().unwrap(), "ready");
         let (before, b, ..) = crate::capture::capture_monitor_raw(Some(0), None).unwrap();
@@ -594,11 +656,27 @@ mod tests {
         .unwrap();
         let probe = crate::feedback::Probe::new(&before, b);
         let cancel = tokio_util::sync::CancellationToken::new();
+        #[cfg(target_os = "linux")]
         assert_eq!(
             probe.observe(0, 105, &cancel),
             crate::feedback::Effect::Quiet
         );
-        let mut driver = EnigoInputDriver::new(None).unwrap();
+        #[cfg(target_os = "linux")]
+        let target = None;
+        #[cfg(target_os = "windows")]
+        let target = {
+            let fixture = crate::platform_win::list_visible_windows(&[])
+                .into_iter()
+                .find(|win| {
+                    win.is_foreground
+                        && win.process_id == child.id()
+                        && win.title == "OpenDive fixture"
+                })
+                .expect("test canvas must own focus");
+            assert!(fits_window(&strokes, &b, &fixture));
+            Some(fixture.hwnd)
+        };
+        let mut driver = EnigoInputDriver::new(target).unwrap();
         let start = Instant::now();
         let outcome = draw(
             &strokes,
@@ -671,8 +749,48 @@ mod tests {
         img.fill(255);
         render(&mut img, &lines);
         assert!(visible(&img, &b, &plan));
+        let mut scaled = b;
+        scaled.scale_factor = 1.5;
+        let mut faint = image::RgbaImage::from_pixel(1000, 1000, image::Rgba([255; 4]));
+        for (x, y, p) in img.enumerate_pixels() {
+            if p[0] == 0 {
+                faint.put_pixel(x, y + 3, image::Rgba([224, 224, 224, 255]));
+            }
+        }
+        assert!(visible(&faint, &scaled, &lines[..8]));
+        assert!(visible(&faint, &scaled, &plan));
+        let mut short = image::RgbaImage::from_pixel(1000, 1000, image::Rgba([255; 4]));
+        render(&mut short, &lines[..3]);
+        assert!(!visible(&short, &b, &lines[..8]));
+        render(&mut short, &lines[..8]);
+        assert!(visible(&short, &b, &lines[..8]));
+        assert!(!visible(&short, &b, &plan));
         img.fill(0);
+        assert!(!visible(&img, &b, &lines[..8]));
         assert!(!visible(&img, &b, &plan));
+    }
+
+    #[test]
+    fn a_late_frame_can_confirm_ink_but_a_focus_change_stops_immediately() {
+        let mut reads = 0;
+        assert!(wait_for_ink(
+            || {
+                reads += 1;
+                Some(reads == 3)
+            },
+            |_| {}
+        ));
+        assert_eq!(reads, 3);
+        assert!(!wait_for_ink(|| None, |_| panic!("lost focus")));
+        let mut reads = 0;
+        assert!(!wait_for_ink(
+            || {
+                reads += 1;
+                Some(false)
+            },
+            |_| {}
+        ));
+        assert_eq!(reads, 4);
     }
 
     #[test]

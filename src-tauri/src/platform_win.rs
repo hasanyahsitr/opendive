@@ -296,6 +296,8 @@ mod imp {
             "word" | "winword" | "microsoft word" => "winword",
             "excel" | "microsoft excel" => "excel",
             "powerpoint" | "powerpnt" => "powerpnt",
+            "capcut" | "cap cut" | "capcut.exe" => "CapCut.exe",
+            "canva" | "canva.exe" => "Canva.exe",
             "spotify" => "spotify",
             "discord" => "discord",
             "whatsapp" => "whatsapp:",
@@ -325,7 +327,10 @@ mod imp {
         }
     }
 
-    pub fn launch_app_native(safe_app: &str) -> Result<(), String> {
+    pub fn launch_app_native(
+        safe_app: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
         let norm = safe_app
             .replace('İ', "i")
             .to_lowercase()
@@ -336,22 +341,45 @@ mod imp {
         } else {
             target_raw
         };
-        let op = to_wide_null("open");
-        let file = to_wide_null(target);
-        let code = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            ) as isize
+        let open = |path: &str| -> Result<isize, String> {
+            if cancel.is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            let op = to_wide_null("open");
+            let file = to_wide_null(path);
+            Ok(unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                ) as isize
+            })
         };
-        if code > 32 {
-            Ok(())
-        } else {
-            Err(format!("Uygulama açılamadı ({safe_app} -> code {code})"))
+        let mut code = open(target)?;
+        // A successful dispatch, access denial or unknown error must never
+        // trigger a second launch. Only recover from a missing association.
+        if matches!(code, 2 | 3 | 31) {
+            if let Some(found) = crate::app_catalog::windows_catalog::resolve(safe_app, cancel)? {
+                code = open(&found)?;
+            }
+        }
+        match code {
+            33.. => Ok(()),
+            2 | 3 | 31 => {
+                let hint = match target {
+                    "Canva.exe" => " Web sürümü için “canva.com aç” diyebilirsiniz.",
+                    "CapCut.exe" => " Web sürümü için “capcut.com aç” diyebilirsiniz.",
+                    _ => " Başlat menüsündeki tam adını deneyin.",
+                };
+                Err(format!("{safe_app} bulunamadı.{hint}"))
+            }
+            5 => Err(format!(
+                "Windows, {safe_app} uygulamasına erişimi reddetti."
+            )),
+            _ => Err(format!("Windows, {safe_app} uygulamasını başlatamadı.")),
         }
     }
 
@@ -760,6 +788,10 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use objc2_app_kit::{
+        NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
+        NSWorkspace,
+    };
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
@@ -774,7 +806,10 @@ mod imp {
             .map_err(|e| format!("macOS open failed: {e}"))
     }
 
-    pub fn launch_app_native(safe_app: &str) -> Result<(), String> {
+    pub fn launch_app_native(
+        safe_app: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
         let norm = safe_app
             .replace('İ', "i")
             .to_lowercase()
@@ -792,6 +827,8 @@ mod imp {
             "word" | "winword" | "microsoft word" => "Microsoft Word",
             "excel" | "microsoft excel" => "Microsoft Excel",
             "powerpoint" | "powerpnt" => "Microsoft PowerPoint",
+            "capcut" | "cap cut" => "CapCut",
+            "canva" => "Canva",
             "spotify" => "Spotify",
             "discord" => "Discord",
             "whatsapp" => "WhatsApp",
@@ -808,63 +845,80 @@ mod imp {
             }
             _ => safe_app,
         };
-        Command::new("open")
-            .arg("-a")
-            .arg(target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("macOS launch_app failed: {e}"))
-    }
-
-    pub fn list_visible_windows(_monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
-        let mut child = match Command::new("osascript")
-            .arg("-e")
-            .arg("tell application \"System Events\" to get name of every application process whose background only is false and visible is true")
-            .stdout(Stdio::piped())
+        let mut roots = vec![
+            std::path::PathBuf::from("/Applications"),
+            "/System/Applications".into(),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(std::path::PathBuf::from(home).join("Applications"));
+        }
+        let bundle = crate::app_catalog::bundle(&roots, target)?;
+        if cancel.is_cancelled() {
+            return Err("Cancelled".into());
+        }
+        let mut cmd = Command::new("/usr/bin/open");
+        if let Some(path) = bundle {
+            cmd.arg(path);
+        } else {
+            cmd.arg("-a").arg(target);
+        }
+        let mut child = cmd
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-
-        let deadline = Instant::now() + Duration::from_millis(300);
+            .map_err(|_| "macOS uygulama başlatıcısı açılamadı.")?;
+        let start = Instant::now();
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(15));
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => {
+                    return Err(format!(
+                        "{safe_app} açılamadı. Uygulamalar klasöründeki adı kontrol edin."
+                    ))
+                }
+                Ok(None) if start.elapsed() < Duration::from_secs(3) && !cancel.is_cancelled() => {
+                    std::thread::sleep(Duration::from_millis(15))
                 }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Vec::new();
+                    return Err("macOS açma isteğini doğrulayamadı.".into());
                 }
             }
         }
+    }
 
-        let output = match child.wait_with_output() {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
-        let raw = String::from_utf8_lossy(&output.stdout);
-        raw.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .enumerate()
-            .map(|(i, title)| WindowInfo {
-                hwnd: (i + 1) as isize,
-                title,
-                process_id: 0,
-                monitor_index: None,
-                left: 0,
-                top: 0,
-                width: 0,
-                height: 0,
-                minimized: false,
-                is_foreground: false,
+    // Peekaboo ApplicationService+Lifecycle.swift, adapted to objc2.
+    // Use the live process identity instead of synthetic list indices.
+    pub fn list_visible_windows(_monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
+        let mut apps: Vec<_> = NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter_map(|app| {
+                let pid = app.processIdentifier();
+                if pid <= 0
+                    || pid as u32 == std::process::id()
+                    || app.isTerminated()
+                    || app.activationPolicy() != NSApplicationActivationPolicy::Regular
+                {
+                    return None;
+                }
+                Some(WindowInfo {
+                    hwnd: pid as isize,
+                    process_id: pid as u32,
+                    title: app.localizedName()?.to_string(),
+                    monitor_index: None,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    minimized: app.isHidden(),
+                    is_foreground: app.isActive(),
+                })
             })
-            .collect()
+            .collect();
+        apps.sort_by_key(|a| (!a.is_foreground, a.minimized));
+        apps
     }
 
     pub fn focus_window_by_title(
@@ -872,27 +926,32 @@ mod imp {
         monitors: &[MonitorInfo],
     ) -> Result<WindowInfo, String> {
         let windows = list_visible_windows(monitors);
-        let matched = find_matching_window_index(&windows, query).map(|i| windows[i].clone());
-        let mut win = matched.ok_or_else(|| "No matching visible application".to_string())?;
-        let app_name = &win.title;
-        let status = Command::new("osascript")
-            .arg("-e")
-            .arg("on run argv")
-            .arg("-e")
-            .arg("tell application (item 1 of argv) to activate")
-            .arg("-e")
-            .arg("end run")
-            .arg("--")
-            .arg(&app_name)
-            .status()
-            .map_err(|e| format!("macOS focus failed: {e}"))?;
-
-        if !status.success() {
-            return Err(format!("Uygulama odaklanamadı: \"{app_name}\""));
+        let i = find_matching_window_index(&windows, query).ok_or("No matching application")?;
+        let mut win = windows[i].clone();
+        let app =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(win.process_id as i32)
+                .filter(|a| {
+                    !a.isTerminated()
+                        && a.localizedName()
+                            .is_some_and(|n| n.to_string() == win.title)
+                })
+                .ok_or("Application changed before activation")?;
+        if app.isHidden() {
+            app.unhide();
         }
-
-        win.is_foreground = true;
-        Ok(win)
+        if !app.isActive() {
+            app.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(550) {
+            if last_external_hwnd() == Some(win.hwnd) && !app.isTerminated() {
+                win.minimized = false;
+                win.is_foreground = true;
+                return Ok(win);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("macOS uygulamayı öne getiremedi.".into())
     }
 
     pub fn manage_window(
@@ -915,7 +974,10 @@ mod imp {
     pub fn capture_external_foreground() {}
     pub fn start_foreground_tracker() {}
     pub fn last_external_hwnd() -> Option<isize> {
-        None
+        let pid = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()?
+            .processIdentifier();
+        (pid > 0 && pid as u32 != std::process::id()).then_some(pid as isize)
     }
     pub fn restore_external_foreground() -> bool {
         false
@@ -1031,7 +1093,20 @@ pub fn open_url_native(raw_url: &str) -> Result<String, String> {
 }
 
 pub fn launch_app_native(raw_app: &str) -> Result<String, String> {
+    launch_app_cancellable(raw_app, &tokio_util::sync::CancellationToken::new())
+}
+
+pub(crate) fn launch_app_cancellable(
+    raw_app: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, String> {
     let safe_app = validate_safe_app_name(raw_app)?;
+    if cancel.is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    imp::launch_app_native(&safe_app, cancel)?;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     imp::launch_app_native(&safe_app)?;
     Ok(safe_app)
 }

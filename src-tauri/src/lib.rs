@@ -1,4 +1,6 @@
 pub mod agent;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+mod app_catalog;
 pub mod capture;
 mod clock;
 mod codex;

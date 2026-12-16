@@ -3,7 +3,9 @@ import os
 import tkinter as tk
 
 root = tk.Tk()
+root.title("OpenDive fixture")
 root.overrideredirect(True)
+root.attributes("-topmost", True)
 root.geometry("1000x1000+0+0")
 canvas = tk.Canvas(root, bg="white", highlightthickness=0)
 canvas.pack(fill="both", expand=True)
@@ -18,7 +20,7 @@ def begin(event):
 
 def draw(event):
     if last:
-        canvas.create_line(*last, event.x, event.y, fill="black", width=2)
+        canvas.create_line(*last, event.x, event.y, fill="#dedede" if os.getenv("OD_CLOCK_FAINT") else "black", width=1)
         begin(event)
 
 
@@ -27,6 +29,9 @@ canvas.bind("<ButtonPress-1>", begin)
 if not os.getenv("OD_CLOCK_ENDPOINTS_ONLY"):
     canvas.bind("<B1-Motion>", draw)
 canvas.bind("<ButtonRelease-1>", draw)
+root.update()
+root.lift()
+root.focus_force()
 root.update()
 print("ready", flush=True)
 root.mainloop()
